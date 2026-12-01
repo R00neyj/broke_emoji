@@ -195,10 +195,11 @@ async function renderGrid() {
     img.src = await imageUrl(tab.name, name);
     img.draggable = false;
     cell.append(img);
-    cell.onclick = () => {
+    cell.onclick = (e) => {
       if (dragged) return;
       if (selection) toggleSelected(name, cell);
-      else run(() => copyImage(img, cell));
+      // Ctrl+click = 원본 크기로 복사; otherwise the global fit setting decides.
+      else run(() => copyImage(img, cell, e.ctrlKey || undefined));
     };
     cell.onpointerdown = (e) => {
       hidePeek();
@@ -219,7 +220,7 @@ async function renderGrid() {
       if (selection) return;
       showMenu(e.clientX, e.clientY, [
         ['복사', () => run(() => copyImage(img, cell))],
-        ['원본 크기로 복사', () => run(() => copyImage(img, cell, true))],
+        ['원본 크기로 복사 (Ctrl+클릭)', () => run(() => copyImage(img, cell, true))],
         ['자르기', () => openCropper(tab.name, name, img)],
         ['투명 처리 (클릭해서 지우기)', () => openEraser(tab.name, name, img)],
         ['여러 개 선택', () => { selection = new Set(); toggleSelected(name, cell); }],
@@ -570,24 +571,25 @@ async function run(fn) {
 function composite(img, original = settings.fit === 'original') {
   const w = img.naturalWidth;
   const h = img.naturalHeight;
-  const c = document.createElement('canvas');
-  const ctx = c.getContext('2d');
-  // "original": paste at the stored image's own size, no canvas or scaling.
+  let cw, ch, r;
   if (original) {
-    c.width = w;
-    c.height = h;
-    ctx.fillStyle = settings.bg;
-    ctx.fillRect(0, 0, w, h);
-    ctx.drawImage(img, 0, 0);
-    return c;
+    // "original": the stored image's own size, no canvas or padding; only images
+    // larger than ORIGINAL_MAX are scaled down so the clipboard bitmap stays small.
+    const s = Math.min(1, ORIGINAL_MAX / Math.max(w, h));
+    cw = Math.max(1, Math.round(w * s));
+    ch = Math.max(1, Math.round(h * s));
+    r = { x: 0, y: 0, w: cw, h: ch };
+  } else {
+    cw = ch = settings.size;
+    r = fitBox(w, h, cw, settings.pad, settings.fit === 'cover');
   }
-  const size = settings.size;
-  c.width = c.height = size;
+  const c = document.createElement('canvas');
+  c.width = cw;
+  c.height = ch;
+  const ctx = c.getContext('2d');
   ctx.fillStyle = settings.bg;
-  ctx.fillRect(0, 0, size, size);
-  const cover = settings.fit === 'cover';
-  const r = fitBox(w, h, size, settings.pad, cover);
-  if (cover) {
+  ctx.fillRect(0, 0, cw, ch);
+  if (!original && settings.fit === 'cover') {
     ctx.beginPath();
     ctx.rect(r.clip.x, r.clip.y, r.clip.w, r.clip.h);
     ctx.clip();
@@ -598,13 +600,15 @@ function composite(img, original = settings.fit === 'original') {
   // Downscaling softens edges; a light unsharp mask restores them. Flat areas
   // (the chat background) are unchanged; only edges gain slight contrast.
   if (shrunk) {
-    const id = ctx.getImageData(0, 0, size, size);
-    sharpen(id.data, size, size, COPY_SHARPEN);
+    const id = ctx.getImageData(0, 0, cw, ch);
+    sharpen(id.data, cw, ch, COPY_SHARPEN);
     ctx.putImageData(id, 0, 0);
   }
   return c;
 }
 
+// Longest side of an original-size copy/drag; the stored file keeps its size.
+const ORIGINAL_MAX = 1024;
 const COPY_SHARPEN = 0.35;
 
 // One large drawImage downscale drops detail (thin lines alias or smear), so
@@ -629,7 +633,8 @@ function halveTowards(img, w, h, tw, th) {
 async function copyImage(img, cell, original) {
   const c = composite(img, original);
   const { data } = c.getContext('2d').getImageData(0, 0, c.width, c.height);
-  await invoke('copy_image', { width: c.width, height: c.height, rgba: Array.from(data) });
+  // Raw body instead of a JSON number array: no per-byte serialization.
+  await invoke('copy_image', new Uint8Array(data.buffer), { headers: { width: String(c.width), height: String(c.height) } });
   cell.classList.remove('copied');
   void cell.offsetWidth;
   cell.classList.add('copied');
@@ -655,8 +660,8 @@ addEventListener('pointermove', (e) => {
   draggingOut = true;
   run(async () => {
     const blob = await new Promise((res) => composite(img).toBlob(res, 'image/png'));
-    const png = Array.from(new Uint8Array(await blob.arrayBuffer()));
-    await invoke('start_drag', { png });
+    const png = new Uint8Array(await blob.arrayBuffer());
+    await invoke('start_drag', png);
   });
 });
 

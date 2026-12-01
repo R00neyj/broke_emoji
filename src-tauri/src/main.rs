@@ -335,8 +335,16 @@ fn install_update() -> Result<(), String> {
 }
 
 /// Puts an opaque RGBA bitmap on the clipboard as image data (not a file path).
+/// The pixels arrive as the raw request body; `width`/`height` as headers.
 #[tauri::command]
-fn copy_image(width: usize, height: usize, rgba: Vec<u8>) -> Result<(), String> {
+fn copy_image(request: tauri::ipc::Request<'_>) -> Result<(), String> {
+    let tauri::ipc::InvokeBody::Raw(rgba) = request.body() else {
+        return Err("이미지 데이터가 없어요".into());
+    };
+    let dim = |name: &str| {
+        request.headers().get(name).and_then(|v| v.to_str().ok()?.parse::<usize>().ok()).ok_or("이미지 크기가 없어요")
+    };
+    let (width, height) = (dim("width")?, dim("height")?);
     if rgba.len() != width * height * 4 {
         return Err("이미지 크기가 맞지 않아요".into());
     }
@@ -345,7 +353,7 @@ fn copy_image(width: usize, height: usize, rgba: Vec<u8>) -> Result<(), String> 
             c.set_image(arboard::ImageData {
                 width,
                 height,
-                bytes: Cow::Owned(rgba),
+                bytes: Cow::Borrowed(rgba),
             })
         })
         .map_err(err)
@@ -356,7 +364,10 @@ fn copy_image(width: usize, height: usize, rgba: Vec<u8>) -> Result<(), String> 
 /// The drop target may read the file later (e.g. after a send confirmation), so
 /// files are only cleared on the next app start.
 #[tauri::command]
-fn start_drag(window: WebviewWindow, data: State<DataDir>, png: Vec<u8>) -> Result<(), String> {
+fn start_drag(window: WebviewWindow, data: State<DataDir>, request: tauri::ipc::Request<'_>) -> Result<(), String> {
+    let tauri::ipc::InvokeBody::Raw(png) = request.body() else {
+        return Err("이미지 데이터가 없어요".into());
+    };
     let dir = data.0.join("drag");
     fs::create_dir_all(&dir).map_err(err)?;
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map_err(err)?.as_millis();
