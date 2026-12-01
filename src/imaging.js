@@ -277,8 +277,33 @@
     };
   }
 
+  // Unsharp mask on RGBA pixels (in place): p += amount * (p - blur3x3), where the
+  // blur is the [1 2 1]² kernel with edge pixels clamped. Alpha is left as is.
+  function sharpen(d, W, H, amount) {
+    const src = d.slice();
+    for (let y = 0; y < H; y++) {
+      const ym = (y > 0 ? y - 1 : 0) * W;
+      const y0 = y * W;
+      const yp = (y < H - 1 ? y + 1 : y) * W;
+      for (let x = 0; x < W; x++) {
+        const xm = x > 0 ? x - 1 : 0;
+        const xp = x < W - 1 ? x + 1 : x;
+        const i = (y0 + x) * 4;
+        for (let c = 0; c < 3; c++) {
+          const blur = (
+            src[(ym + xm) * 4 + c] + 2 * src[(ym + x) * 4 + c] + src[(ym + xp) * 4 + c] +
+            2 * src[(y0 + xm) * 4 + c] + 4 * src[i + c] + 2 * src[(y0 + xp) * 4 + c] +
+            src[(yp + xm) * 4 + c] + 2 * src[(yp + x) * 4 + c] + src[(yp + xp) * 4 + c]
+          ) / 16;
+          d[i + c] = src[i + c] + amount * (src[i + c] - blur);
+        }
+      }
+    }
+  }
+
   exports.removeBackground = removeBackground;
   exports.eraseAt = eraseAt;
   exports.alphaBBox = alphaBBox;
   exports.fitBox = fitBox;
+  exports.sharpen = sharpen;
 })(typeof module === 'object' ? module.exports : (window.imaging = {}));

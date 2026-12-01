@@ -15,7 +15,7 @@ with sync_playwright() as p:
     browser = p.chromium.launch(channel='msedge', headless=True)
     page = browser.new_page()
     page.add_script_tag(content=(ROOT / 'src/imaging.js').read_text(encoding='utf-8'))
-    page.add_script_tag(content='const { removeBackground, alphaBBox, fitBox } = window.imaging; const STORE_MAX = 360; let settings;\n' + processing + composite)
+    page.add_script_tag(content='const { removeBackground, alphaBBox, fitBox, sharpen } = window.imaging; const STORE_MAX = 360; let settings;\n' + processing + composite)
     results = page.evaluate('''async () => {
       const results = [];
       function check(ok, message) { if (!ok) throw new Error(message); }

@@ -2,7 +2,7 @@
 
 const { invoke } = window.__TAURI__.core;
 const appWindow = window.__TAURI__.window.getCurrentWindow();
-const { removeBackground, eraseAt, alphaBBox, fitBox } = window.imaging;
+const { removeBackground, eraseAt, alphaBBox, fitBox, sharpen } = window.imaging;
 
 // Imported images are stored at most this large (KakaoTalk emoticon reference size).
 const STORE_MAX = 360;
@@ -585,7 +585,6 @@ function composite(img, original = settings.fit === 'original') {
   c.width = c.height = size;
   ctx.fillStyle = settings.bg;
   ctx.fillRect(0, 0, size, size);
-  ctx.imageSmoothingQuality = 'high';
   const cover = settings.fit === 'cover';
   const r = fitBox(w, h, size, settings.pad, cover);
   if (cover) {
@@ -593,8 +592,38 @@ function composite(img, original = settings.fit === 'original') {
     ctx.rect(r.clip.x, r.clip.y, r.clip.w, r.clip.h);
     ctx.clip();
   }
-  ctx.drawImage(img, r.x, r.y, r.w, r.h);
+  const shrunk = r.w < w;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(shrunk ? halveTowards(img, w, h, r.w, r.h) : img, r.x, r.y, r.w, r.h);
+  // Downscaling softens edges; a light unsharp mask restores them. Flat areas
+  // (the chat background) are unchanged; only edges gain slight contrast.
+  if (shrunk) {
+    const id = ctx.getImageData(0, 0, size, size);
+    sharpen(id.data, size, size, COPY_SHARPEN);
+    ctx.putImageData(id, 0, 0);
+  }
   return c;
+}
+
+const COPY_SHARPEN = 0.35;
+
+// One large drawImage downscale drops detail (thin lines alias or smear), so
+// halve repeatedly while the result stays at least the target size; the
+// caller's final draw then scales by less than 2×.
+function halveTowards(img, w, h, tw, th) {
+  let src = img;
+  while (w / 2 >= tw && h / 2 >= th) {
+    w = Math.round(w / 2);
+    h = Math.round(h / 2);
+    const t = document.createElement('canvas');
+    t.width = w;
+    t.height = h;
+    const tc = t.getContext('2d');
+    tc.imageSmoothingQuality = 'high';
+    tc.drawImage(src, 0, 0, w, h);
+    src = t;
+  }
+  return src;
 }
 
 async function copyImage(img, cell, original) {
