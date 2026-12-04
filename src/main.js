@@ -4,8 +4,9 @@ const { invoke } = window.__TAURI__.core;
 const appWindow = window.__TAURI__.window.getCurrentWindow();
 const { removeBackground, eraseAt, alphaBBox, fitBox, sharpen } = window.imaging;
 
-// Imported images are stored at most this large (KakaoTalk emoticon reference size).
-const STORE_MAX = 360;
+// Imported images are stored at most this large: enough detail for an
+// original-size copy (ORIGINAL_MAX); normal copies shrink to the output size.
+const STORE_MAX = 1024;
 const KAKAO_DEFAULT_BG = '#bacee0';
 
 const DEFAULTS = { bg: KAKAO_DEFAULT_BG, size: 120, pad: 0, fit: 'contain', removeBg: true, tol: 24, dock: false, dockSide: 'right', autostart: false, updateCheck: false, dir: '', theme: 'system' };
@@ -36,7 +37,8 @@ const el = (tag, cls, text) => {
 
 let tabs = [];
 let current = '';
-const urls = new Map(); // "tab/name" -> object URL
+const urls = new Map(); // "tab/name" -> object URL of the full image (recently used only)
+const thumbs = new Map(); // "tab/name" -> promise of a thumbnail object URL
 
 // ---------- toast / menu ----------
 
@@ -68,14 +70,96 @@ addEventListener('contextmenu', (e) => e.preventDefault());
 
 // ---------- gallery ----------
 
+// Cells and tab icons show thumbnails made in memory at the cell's size in
+// device pixels: stored images can be up to 1024 px, and decoding hundreds of
+// those at full size takes a lot of memory. Full images are read on demand.
+const THUMB = Math.ceil(70 * Math.max(1, devicePixelRatio));
+const THUMB_JOBS = 4; // full-size decodes at once while making thumbnails
+const FULL_CACHE = 24; // full images kept as object URLs, most recently used
+let thumbJobs = 0;
+const thumbQueue = [];
+
+// Full-size object URL; the least recently used beyond FULL_CACHE are dropped.
 async function imageUrl(tab, name) {
   const key = tab + '/' + name;
-  if (!urls.has(key)) {
+  let url = urls.get(key);
+  if (!url) {
     const bytes = await invoke('read_image', { tab, name });
-    urls.set(key, URL.createObjectURL(new Blob([bytes], { type: 'image/png' })));
+    url = urls.get(key) ?? URL.createObjectURL(new Blob([bytes], { type: 'image/png' }));
   }
-  return urls.get(key);
+  urls.delete(key);
+  urls.set(key, url);
+  for (const [k, u] of urls) {
+    if (urls.size <= FULL_CACHE) break;
+    URL.revokeObjectURL(u);
+    urls.delete(k);
+  }
+  return url;
 }
+
+// Decoded full-size image for copy, drag, crop and erase.
+async function loadImage(tab, name) {
+  const img = new Image();
+  img.src = await imageUrl(tab, name);
+  await img.decode();
+  return img;
+}
+
+function thumbUrl(tab, name) {
+  const key = tab + '/' + name;
+  let p = thumbs.get(key);
+  if (!p) {
+    p = queueThumb(() => makeThumb(tab, name));
+    // A failed read (e.g. a file still being copied) is retried on the next render.
+    p.catch(() => { if (thumbs.get(key) === p) thumbs.delete(key); });
+    thumbs.set(key, p);
+  }
+  return p;
+}
+
+// Bounds how many full-size images are decoded at once for thumbnails.
+async function queueThumb(job) {
+  while (thumbJobs >= THUMB_JOBS) await new Promise((res) => thumbQueue.push(res));
+  thumbJobs++;
+  try {
+    return await job();
+  } finally {
+    thumbJobs--;
+    thumbQueue.shift()?.();
+  }
+}
+
+// Short side scaled to THUMB, so both contain and cover fill the cell sharply.
+async function makeThumb(tab, name) {
+  const blob = new Blob([await invoke('read_image', { tab, name })], { type: 'image/png' });
+  const bmp = await createImageBitmap(blob);
+  const s = THUMB / Math.min(bmp.width, bmp.height);
+  if (s >= 1) {
+    bmp.close();
+    return URL.createObjectURL(blob);
+  }
+  const w = Math.max(1, Math.round(bmp.width * s));
+  const h = Math.max(1, Math.round(bmp.height * s));
+  const c = canvasOf(w, h);
+  const ctx = c.getContext('2d');
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(halveTowards(bmp, bmp.width, bmp.height, w, h), 0, 0, w, h);
+  bmp.close();
+  return URL.createObjectURL(await new Promise((res) => c.toBlob(res, 'image/png')));
+}
+
+// Drops cached images whose "tab/name" key passes `test` (all by default),
+// e.g. after files were replaced, moved or deleted.
+function forgetImages(test = () => true) {
+  for (const [key, url] of urls) {
+    if (test(key)) { URL.revokeObjectURL(url); urls.delete(key); }
+  }
+  for (const [key, p] of thumbs) {
+    if (test(key)) { p.then(URL.revokeObjectURL, () => {}); thumbs.delete(key); }
+  }
+}
+
+const showError = (e) => toast(String(e), true);
 
 // Gallery fingerprint as of the last refresh; see the folder watch below.
 let stamp = '';
@@ -108,8 +192,7 @@ function watchGallery() {
     try {
       if (await invoke('gallery_stamp') === stamp) return;
       // Files may have been overwritten under the same name, so drop cached images.
-      urls.forEach((u) => URL.revokeObjectURL(u));
-      urls.clear();
+      forgetImages();
       await refresh();
     } catch {
       stamp = ''; // e.g. a file still being copied; retry on the next tick
@@ -127,7 +210,7 @@ async function renderPacks() {
     b.title = t.name || '기본';
     if (t.files.length) {
       const img = el('img');
-      img.src = await imageUrl(t.name, t.files[0]);
+      thumbUrl(t.name, t.files[0]).then((u) => { img.src = u; }, showError);
       b.append(img);
     } else {
       b.append(el('span', 'pack-text', (t.name || '기본').slice(0, 2)));
@@ -138,9 +221,7 @@ async function renderPacks() {
         ['이름 변경', () => editTabName(b, t.name, async (name) => {
           if (name === t.name) return;
           await invoke('rename_tab', { from: t.name, to: name });
-          for (const [key, url] of urls) {
-            if (key.startsWith(t.name + '/')) { URL.revokeObjectURL(url); urls.delete(key); }
-          }
+          forgetImages((key) => key.startsWith(t.name + '/'));
           if (current === t.name) current = name;
         })],
         ['탭 삭제 (빈 탭만)', () => run(async () => { await invoke('delete_tab', { name: t.name }); await refresh(); })],
@@ -189,22 +270,24 @@ async function renderGrid() {
     grid.replaceChildren(el('p', 'empty', '이미지를 끌어다 놓거나\nCtrl+V로 붙여넣으세요'));
     return;
   }
-  const cells = await Promise.all(tab.files.map(async (name) => {
+  const cells = tab.files.map((name) => {
     const cell = el('button', 'cell' + (selection?.has(name) ? ' selected' : ''));
     const img = el('img');
-    img.src = await imageUrl(tab.name, name);
+    thumbUrl(tab.name, name).then((u) => { img.src = u; }, showError);
     img.draggable = false;
     cell.append(img);
+    const copy = (original) => run(async () => copyImage(await loadImage(tab.name, name), cell, original));
+    const open = (view) => run(async () => view(tab.name, name, await loadImage(tab.name, name)));
     cell.onclick = (e) => {
       if (dragged) return;
       if (selection) toggleSelected(name, cell);
       // Ctrl+click = 원본 크기로 복사; otherwise the global fit setting decides.
-      else run(() => copyImage(img, cell, e.ctrlKey || undefined));
+      else copy(e.ctrlKey || undefined);
     };
     cell.onpointerdown = (e) => {
       hidePeek();
       if (e.button !== 0) return;
-      if (!selection) dragFrom = { x: e.clientX, y: e.clientY, img };
+      if (!selection) dragFrom = { x: e.clientX, y: e.clientY, tab: tab.name, name };
       clearTimeout(pressTimer);
       pressTimer = setTimeout(() => {
         if (selection) return;
@@ -219,18 +302,18 @@ async function renderGrid() {
       hidePeek();
       if (selection) return;
       showMenu(e.clientX, e.clientY, [
-        ['복사', () => run(() => copyImage(img, cell))],
-        ['원본 크기로 복사 (Ctrl+클릭)', () => run(() => copyImage(img, cell, true))],
-        ['자르기', () => openCropper(tab.name, name, img)],
-        ['투명 처리 (클릭해서 지우기)', () => openEraser(tab.name, name, img)],
+        ['복사', () => copy()],
+        ['원본 크기로 복사 (Ctrl+클릭)', () => copy(true)],
+        ['자르기', () => open(openCropper)],
+        ['투명 처리 (클릭해서 지우기)', () => open(openEraser)],
         ['여러 개 선택', () => { selection = new Set(); toggleSelected(name, cell); }],
         ['삭제', () => run(() => deleteImages(tab.name, [name]))],
       ]);
     };
-    cell.onpointerenter = (e) => { if (e.pointerType === 'mouse') schedulePeek(cell, img); };
+    cell.onpointerenter = (e) => { if (e.pointerType === 'mouse') schedulePeek(cell, tab.name, name); };
     cell.onpointerleave = hidePeek;
     return cell;
-  }));
+  });
   hidePeek();
   grid.replaceChildren(...cells);
 }
@@ -243,21 +326,27 @@ const PEEK_DELAY_MS = 350;
 const PEEK_MAX = 220;
 const PEEK_GAP = 6;
 let peekTimer;
+let peekSeq = 0; // bumped on hide so a late full-size load cannot reopen the preview
 
-function schedulePeek(cell, img) {
-  clearTimeout(peekTimer);
-  peekTimer = setTimeout(() => showPeek(cell, img), PEEK_DELAY_MS);
+function schedulePeek(cell, tab, name) {
+  hidePeek();
+  const seq = peekSeq;
+  // The cell shows a thumbnail; the enlarged view needs the full image.
+  peekTimer = setTimeout(() => run(async () => {
+    const src = await imageUrl(tab, name);
+    if (seq === peekSeq) showPeek(cell, src);
+  }), PEEK_DELAY_MS);
 }
 
-function showPeek(cell, img) {
-  if (!cell.isConnected || !img.naturalWidth) return;
+function showPeek(cell, src) {
+  if (!cell.isConnected) return;
   const r = cell.getBoundingClientRect();
   const above = r.top - PEEK_GAP * 2;
   const below = innerHeight - r.bottom - PEEK_GAP * 2;
   const size = Math.min(PEEK_MAX, innerWidth - PEEK_GAP * 2, Math.max(above, below));
   if (size <= r.width) return; // no room for anything bigger than the cell itself
   const peek = $('peek');
-  peek.firstElementChild.src = img.src;
+  peek.firstElementChild.src = src;
   Object.assign(peek.style, {
     width: size + 'px',
     height: size + 'px',
@@ -269,6 +358,7 @@ function showPeek(cell, img) {
 
 function hidePeek() {
   clearTimeout(peekTimer);
+  peekSeq++;
   $('peek').hidden = true;
 }
 $('grid').addEventListener('scroll', hidePeek);
@@ -305,8 +395,7 @@ function renderSelectBar() {
 async function deleteImages(tab, names) {
   for (const name of names) {
     await invoke('delete_image', { tab, name });
-    URL.revokeObjectURL(urls.get(tab + '/' + name));
-    urls.delete(tab + '/' + name);
+    forgetImages((key) => key === tab + '/' + name);
   }
   await refresh();
 }
@@ -334,8 +423,7 @@ $('sel-move').onclick = (e) => {
     const names = [...selection];
     for (const name of names) {
       await invoke('move_image', { from: current, name, to: t.name });
-      URL.revokeObjectURL(urls.get(current + '/' + name));
-      urls.delete(current + '/' + name);
+      forgetImages((key) => key === current + '/' + name);
     }
     endSelection();
     await refresh();
@@ -474,9 +562,7 @@ $('crop-new').onclick = () => run(async () => {
 });
 $('crop-overwrite').onclick = () => run(async () => {
   await invoke('replace_image', { tab: crop.tab, name: crop.name, bytes: await croppedPng() });
-  const key = crop.tab + '/' + crop.name;
-  URL.revokeObjectURL(urls.get(key));
-  urls.delete(key);
+  forgetImages((key) => key === crop.tab + '/' + crop.name);
   $('cropper').hidden = true;
   await refresh();
   toast('잘라서 덮어썼어요');
@@ -548,9 +634,7 @@ $('erase-new').onclick = () => run(async () => {
 });
 $('erase-overwrite').onclick = () => run(async () => {
   await invoke('replace_image', { tab: eraser.tab, name: eraser.name, bytes: await erasedPng() });
-  const key = eraser.tab + '/' + eraser.name;
-  URL.revokeObjectURL(urls.get(key));
-  urls.delete(key);
+  forgetImages((key) => key === eraser.tab + '/' + eraser.name);
   $('eraser').hidden = true;
   await refresh();
   toast('투명 처리해서 덮어썼어요');
@@ -644,7 +728,7 @@ async function copyImage(img, cell, original) {
 // Dragging a cell out of the window starts a native file drag of the composited
 // PNG, which KakaoTalk accepts like a file dropped from Explorer.
 const DRAG_THRESHOLD = 6;
-let dragFrom = null; // pointer-down position on a cell
+let dragFrom = null; // pointer-down position and file of a cell
 let dragged = false; // suppresses the click (copy) that may follow a drag
 let draggingOut = false; // our own outgoing drag must not trigger import
 
@@ -653,12 +737,13 @@ addEventListener('pointerup', () => { dragFrom = null; });
 addEventListener('pointermove', (e) => {
   if (!dragFrom || !(e.buttons & 1)) return;
   if (Math.hypot(e.clientX - dragFrom.x, e.clientY - dragFrom.y) < DRAG_THRESHOLD) return;
-  const { img } = dragFrom;
+  const { tab, name } = dragFrom;
   clearTimeout(pressTimer);
   dragFrom = null;
   dragged = true;
   draggingOut = true;
   run(async () => {
+    const img = await loadImage(tab, name);
     const blob = await new Promise((res) => composite(img).toBlob(res, 'image/png'));
     const png = new Uint8Array(await blob.arrayBuffer());
     await invoke('start_drag', png);
@@ -697,10 +782,12 @@ async function processImage(blob) {
 
   const scale = keepOriginalSize ? 1 : Math.min(1, STORE_MAX / Math.max(c.width, c.height));
   if (scale < 1) {
-    const t = canvasOf(Math.max(1, Math.round(c.width * scale)), Math.max(1, Math.round(c.height * scale)));
+    const w = Math.max(1, Math.round(c.width * scale));
+    const h = Math.max(1, Math.round(c.height * scale));
+    const t = canvasOf(w, h);
     ctx = t.getContext('2d');
     ctx.imageSmoothingQuality = 'high';
-    ctx.drawImage(c, 0, 0, t.width, t.height);
+    ctx.drawImage(halveTowards(c, c.width, c.height, w, h), 0, 0, w, h);
     c = t;
   }
   const png = await new Promise((res) => c.toBlob(res, 'image/png'));
@@ -961,8 +1048,7 @@ listen('settings-changed', ({ payload }) => {
   if (dockChanged) run(() => setDock(settings.dock));
   if (autostartChanged) run(() => invoke('set_autostart', { on: settings.autostart }));
   if (dirChanged) {
-    urls.forEach((u) => URL.revokeObjectURL(u));
-    urls.clear();
+    forgetImages();
     current = '';
     run(refresh);
   }
