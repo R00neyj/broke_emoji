@@ -370,6 +370,8 @@ body:has(.selectbar:not([hidden])) .toast { bottom: 60px; }
 .field { display: flex; gap: 4px; align-items: center; }
 .row input[type=number] { width: 72px; }
 .row input[type=text] { flex: 1; min-width: 0; }
+#set-sharpen { width: 120px; accent-color: var(--accent); }
+#sharpen-value { width: 36px; text-align: right; font-variant-numeric: tabular-nums; }
 #set-bg-hex { width: 76px; flex: none; }
 #set-bg { width: 34px; height: 26px; padding: 0; border: 1px solid var(--field-border); }
 

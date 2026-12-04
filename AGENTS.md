@@ -11,7 +11,7 @@ Core flow:
 1. User adds an image (file pick / drag-and-drop / paste).
 2. App processes it: optionally removes a flat background (e.g. the chat background captured in a screenshot) and stores a PNG. Contain/cover modes trim after successful background removal and cap the longest side at 1024 px (halved step by step, so an original-size copy stays sharp); original mode preserves the input canvas dimensions and margins, including when background removal is enabled.
 3. Result appears in a gallery styled after KakaoTalk's emoticon window, previewed on the user's chat background color.
-4. One click composites the image onto the user's chat background color at the output canvas size and copies it to the clipboard. When this shrinks the image, it is halved step by step before the final resize, then lightly sharpened (unsharp mask, amount 0.35) to keep thin lines crisp.
+4. One click composites the image onto the user's chat background color at the output canvas size and copies it to the clipboard. When this shrinks the image, it is halved step by step before the final resize, then sharpened (unsharp mask) to keep thin lines crisp; the amount is a settings slider (`sharpen`, 0–100% in steps of 5, default 35%, 0 = off).
 
 ## Background Color (core requirement)
 

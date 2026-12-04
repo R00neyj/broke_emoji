@@ -75,6 +75,11 @@
         <option value="original">원본 크기 그대로</option>
       </select>
     </label>
+    <label class="row">
+      <span>샤픈 강도</span>
+      <span class="field"><input id="set-sharpen" type="range" min="0" max="100" step="5"><output id="sharpen-value"></output></span>
+    </label>
+    <p class="hint">줄여서 복사할 때만 적용돼요. 0%면 끔.</p>
     <label class="row"><span>추가할 때 배경 제거</span><input id="set-remove" type="checkbox"></label>
     <label class="row"><span>배경 제거 허용 오차</span><input id="set-tol" type="number" min="0" max="128" step="1"></label>
     <label class="row col">

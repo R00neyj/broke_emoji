@@ -8,8 +8,7 @@ const { removeBackground, eraseAt, alphaBBox, fitBox, sharpen } = window.imaging
 // original-size copy (ORIGINAL_MAX); normal copies shrink to the output size.
 const STORE_MAX = 1024;
 const KAKAO_DEFAULT_BG = '#bacee0';
-
-const DEFAULTS = { bg: KAKAO_DEFAULT_BG, size: 120, pad: 0, fit: 'contain', removeBg: true, tol: 24, dock: false, dockSide: 'right', autostart: false, updateCheck: false, dir: '', theme: 'system' };
+const DEFAULTS = { bg: KAKAO_DEFAULT_BG, size: 120, pad: 0, fit: 'contain', sharpen: 35, removeBg: true, tol: 24, dock: false, dockSide: 'right', autostart: false, updateCheck: false, dir: '', theme: 'system' };
 // settings.json next to the exe, injected by the backend before this script runs.
 const settings = { ...DEFAULTS, ...parseSettings(window.__SETTINGS__) };
 delete settings.pinned; // replaced by dock
@@ -681,11 +680,11 @@ function composite(img, original = settings.fit === 'original') {
   const shrunk = r.w < w;
   ctx.imageSmoothingQuality = 'high';
   ctx.drawImage(shrunk ? halveTowards(img, w, h, r.w, r.h) : img, r.x, r.y, r.w, r.h);
-  // Downscaling softens edges; a light unsharp mask restores them. Flat areas
-  // (the chat background) are unchanged; only edges gain slight contrast.
-  if (shrunk) {
+  // Downscaling softens edges; an unsharp mask (strength set by the user)
+  // restores them. Flat areas (the chat background) are unchanged.
+  if (shrunk && settings.sharpen > 0) {
     const id = ctx.getImageData(0, 0, cw, ch);
-    sharpen(id.data, cw, ch, COPY_SHARPEN);
+    sharpen(id.data, cw, ch, settings.sharpen / 100);
     ctx.putImageData(id, 0, 0);
   }
   return c;
@@ -693,7 +692,6 @@ function composite(img, original = settings.fit === 'original') {
 
 // Longest side of an original-size copy/drag; the stored file keeps its size.
 const ORIGINAL_MAX = 1024;
-const COPY_SHARPEN = 0.35;
 
 // One large drawImage downscale drops detail (thin lines alias or smear), so
 // halve repeatedly while the result stays at least the target size; the
@@ -931,6 +929,12 @@ $('set-remove').checked = settings.removeBg;
 $('set-remove').onchange = (e) => { settings.removeBg = e.target.checked; saveSettings(); };
 $('set-fit').value = settings.fit;
 $('set-fit').onchange = (e) => { settings.fit = e.target.value; saveSettings(); applyFit(); };
+// Unsharp-mask amount (%) for shrunk copies; the label follows while dragging.
+const showSharpen = () => { $('sharpen-value').textContent = settings.sharpen + '%'; };
+$('set-sharpen').value = settings.sharpen;
+showSharpen();
+$('set-sharpen').oninput = (e) => { settings.sharpen = Number(e.target.value); showSharpen(); };
+$('set-sharpen').onchange = saveSettings;
 // Gallery preview mirrors what gets copied; "original" previews like contain.
 // Size and padding do not apply to "original".
 function applyFit() {
@@ -1030,6 +1034,8 @@ function syncFromSettings() {
   for (const k of ['size', 'pad', 'tol']) $('set-' + k).value = settings[k];
   $('set-remove').checked = settings.removeBg;
   $('set-fit').value = settings.fit;
+  $('set-sharpen').value = settings.sharpen;
+  showSharpen();
   $('set-theme').value = settings.theme;
   $('set-dock-side').value = settings.dockSide;
   $('set-autostart').checked = settings.autostart;
