@@ -2,7 +2,7 @@
 
 // Gallery window (index.html). Settings, toast and look helpers come from common.js.
 
-const { removeBackground, eraseAt, alphaBBox, fitBox, sharpen } = window.imaging;
+const { removeBackground, alphaBBox, fitBox, sharpen } = window.imaging;
 
 // Imported images are stored at most this large: enough detail for an
 // original-size copy (ORIGINAL_MAX); normal copies shrink to the output size.
@@ -36,15 +36,6 @@ function showMenu(x, y, items, above) {
 const hideMenu = () => { $('menu').hidden = true; };
 
 // ---------- image pipeline ----------
-
-const canvasOf = (w, h) => {
-  const c = document.createElement('canvas');
-  c.width = w;
-  c.height = h;
-  return c;
-};
-const pngBlob = (c) => new Promise((res) => c.toBlob(res, 'image/png'));
-const pngBytes = async (c) => new Uint8Array(await (await pngBlob(c)).arrayBuffer());
 
 // One large drawImage downscale drops detail (thin lines alias or smear), so
 // halve repeatedly while the result stays at least the target size; the
@@ -245,21 +236,21 @@ function forgetImages(test = () => true) {
   }
 }
 
-// Set by our own image writes (which forget what they replace themselves), so
+// Set by image writes the app made (imports here, saves in the editor window), so
 // the poll noticing them refreshes without dropping every cached image.
 let ownWrite = false;
 
-// PNG sent as the raw body with names in headers: no per-byte JSON serialization.
 async function saveImage(tab, png) {
   ownWrite = true;
-  return invoke('save_image', png, { headers: { tab: encodeURIComponent(tab) } });
+  return savePng(tab, png);
 }
 
-async function replaceImage(tab, name, png) {
+// The editor window saved: drop the replaced image's cache and show the result now.
+listen('image-saved', ({ payload: { tab, name, replaced, message } }) => {
+  if (replaced) forgetImages((key) => key === tab + '/' + name);
   ownWrite = true;
-  await invoke('replace_image', png, { headers: { tab: encodeURIComponent(tab), name: encodeURIComponent(name) } });
-  forgetImages((key) => key === tab + '/' + name);
-}
+  run(async () => { await refresh(); toast(message); });
+});
 
 // Gallery fingerprint as of the last refresh; see the folder watch below.
 let stamp = '';
@@ -531,7 +522,8 @@ async function renderGrid() {
       await copyImage(await loadImage(tab, name), cell, original);
       markUsed(tab, name);
     });
-    const open = (view) => run(async () => view(tab, name, await loadImage(tab, name)));
+    // Crop / erase open in their own window, at the size it was last left.
+    const edit = (mode) => run(() => invoke('open_editor', { mode, tab, name, width: settings.editorW, height: settings.editorH }));
     cell.onclick = (e) => {
       if (dragged) return;
       if (selection) toggleSelected(name, cell);
@@ -562,8 +554,8 @@ async function renderGrid() {
         ['원본 크기로 복사 (Ctrl+클릭)', () => copy(true)],
         [isFavorite(tab, name) ? '즐겨찾기 해제' : '즐겨찾기 추가', () => toggleFavorite(tab, name)],
         ...(listsOpen && listTab === 'recent' ? [['최근 사용에서 빼기', () => forgetRecent(tab, name)]] : []),
-        ['자르기', () => open(openCropper)],
-        ['투명 처리 (클릭해서 지우기)', () => open(openEraser)],
+        ['자르기', () => edit('crop')],
+        ['투명 처리 (지우개 · 마법봉)', () => edit('erase')],
         ...(listsOpen ? [] : [
           ['여러 개 선택', () => { selection = new Set(); toggleSelected(name, cell); }],
           ['삭제', () => run(() => deleteImages(tab, [name]))],
@@ -690,215 +682,6 @@ $('sel-move').onclick = (e) => {
     toast(`${names.length}개를 '${t.name || '기본'}' 탭으로 옮겼어요`);
   })]), true);
 };
-
-// ---------- crop ----------
-
-// Crop rectangle in source-image pixels; the box on screen is derived from it.
-// The box may extend past the image inside a square "frame" of the image's long
-// side, so a wide/tall image can be squared without losing anything; the extra
-// area stays transparent and is filled with the chat background on copy.
-const crop = { tab: '', name: '', img: null, x: 0, y: 0, w: 0, h: 0, scale: 1, ox: 0, oy: 0, frame: null };
-const MIN_CROP = 8;
-
-function openCropper(tab, name, img) {
-  const iw = img.naturalWidth, ih = img.naturalHeight, side = Math.max(iw, ih);
-  const frame = { x: (iw - side) / 2, y: (ih - side) / 2, w: side, h: side };
-  Object.assign(crop, { tab, name, img, frame });
-  $('crop-img').src = img.src;
-  $('cropper').hidden = false;
-  // Default: the largest centered square that stays inside the image.
-  const inner = Math.min(iw, ih);
-  Object.assign(crop, { x: (iw - inner) / 2, y: (ih - inner) / 2, w: inner, h: inner });
-  if (!$('crop-square').checked) Object.assign(crop, { x: 0, y: 0, w: iw, h: ih });
-  layoutCrop();
-}
-
-function closeCropper() {
-  $('cropper').hidden = true;
-  $('crop-img').removeAttribute('src');
-  crop.img = null;
-}
-
-// Room around the frame so handles on its edge are not clipped by the stage.
-const CROP_INSET = 12;
-
-function layoutCrop() {
-  const { img, frame } = crop;
-  const stage = $('crop-stage').getBoundingClientRect();
-  const scale = Math.max(1, Math.min(stage.width, stage.height) - 2 * CROP_INSET) / frame.w;
-  // Screen origin of image pixel (0,0), with the frame centered in the stage.
-  const ox = (stage.width - frame.w * scale) / 2 - frame.x * scale;
-  const oy = (stage.height - frame.h * scale) / 2 - frame.y * scale;
-  Object.assign(crop, { scale, ox, oy });
-  Object.assign($('crop-img').style, {
-    left: ox + 'px', top: oy + 'px',
-    width: img.naturalWidth * scale + 'px', height: img.naturalHeight * scale + 'px',
-  });
-  drawCropBox();
-}
-
-function drawCropBox() {
-  const s = crop.scale;
-  Object.assign($('crop-box').style, {
-    left: crop.ox + crop.x * s + 'px', top: crop.oy + crop.y * s + 'px',
-    width: crop.w * s + 'px', height: crop.h * s + 'px',
-  });
-}
-
-const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
-
-// Resizes by the dragged handle (`dir`: "n", "se", ...); the opposite edges stay put.
-// With the square lock, an edge handle keeps the box centered on the other axis,
-// shifting it as needed so it can still grow to the full frame.
-function resizeCrop(start, dir, dx, dy) {
-  const f = crop.frame, fr = f.x + f.w, fb = f.y + f.h;
-  const W = dir.includes('w'), E = dir.includes('e'), N = dir.includes('n'), S = dir.includes('s');
-  let l = start.x, t = start.y, r = start.x + start.w, b = start.y + start.h;
-  if (W) l = clamp(l + dx, f.x, r - MIN_CROP);
-  if (E) r = clamp(r + dx, l + MIN_CROP, fr);
-  if (N) t = clamp(t + dy, f.y, b - MIN_CROP);
-  if (S) b = clamp(b + dy, t + MIN_CROP, fb);
-  if ($('crop-square').checked) {
-    const horiz = W || E, vert = N || S;
-    // Room from the fixed edges toward the dragged ones.
-    const roomX = W ? r - f.x : E ? fr - l : f.w;
-    const roomY = N ? b - f.y : S ? fb - t : f.h;
-    const want = horiz && vert ? Math.max(r - l, b - t) : horiz ? r - l : b - t;
-    const side = clamp(want, MIN_CROP, Math.min(roomX, roomY));
-    if (W) l = r - side;
-    else if (E) r = l + side;
-    else { l = clamp((l + r - side) / 2, f.x, fr - side); r = l + side; }
-    if (N) t = b - side;
-    else if (S) b = t + side;
-    else { t = clamp((t + b - side) / 2, f.y, fb - side); b = t + side; }
-  }
-  Object.assign(crop, { x: l, y: t, w: r - l, h: b - t });
-}
-
-$('crop-box').onpointerdown = (e) => {
-  e.preventDefault();
-  const box = $('crop-box');
-  box.setPointerCapture(e.pointerId);
-  const dir = e.target.closest('.crop-handle')?.dataset.dir;
-  const start = { px: e.clientX, py: e.clientY, x: crop.x, y: crop.y, w: crop.w, h: crop.h };
-  const f = crop.frame, right = f.x + f.w, bottom = f.y + f.h;
-  box.onpointermove = (m) => {
-    const dx = (m.clientX - start.px) / crop.scale, dy = (m.clientY - start.py) / crop.scale;
-    if (dir) {
-      resizeCrop(start, dir, dx, dy);
-    } else {
-      crop.x = clamp(start.x + dx, f.x, right - crop.w);
-      crop.y = clamp(start.y + dy, f.y, bottom - crop.h);
-    }
-    drawCropBox();
-  };
-  box.onpointerup = () => { box.onpointermove = box.onpointerup = null; };
-};
-
-$('crop-square').onchange = (e) => {
-  if (!e.target.checked) return;
-  const side = Math.min(crop.w, crop.h);
-  Object.assign(crop, { x: crop.x + (crop.w - side) / 2, y: crop.y + (crop.h - side) / 2, w: side, h: side });
-  drawCropBox();
-};
-
-$('crop-cancel').onclick = closeCropper;
-
-function croppedPng() {
-  const x = Math.round(crop.x), y = Math.round(crop.y);
-  const w = Math.max(1, Math.round(crop.w)), h = Math.max(1, Math.round(crop.h));
-  const c = canvasOf(w, h);
-  // Areas of the box outside the image stay transparent.
-  c.getContext('2d').drawImage(crop.img, -x, -y);
-  return pngBytes(c);
-}
-
-$('crop-new').onclick = () => run(async () => {
-  await saveImage(crop.tab, await croppedPng());
-  closeCropper();
-  await refresh();
-  toast('잘라서 새 이미지로 저장했어요');
-});
-$('crop-overwrite').onclick = () => run(async () => {
-  await replaceImage(crop.tab, crop.name, await croppedPng());
-  closeCropper();
-  await refresh();
-  toast('잘라서 덮어썼어요');
-});
-
-// ---------- magic-wand erase ----------
-
-// Clicked areas become transparent (e.g. the inside of a letter "ㅇ", which the
-// automatic removal keeps on white backgrounds to protect eyes and teeth).
-// Previewed on the chat background (CSS), like the gallery.
-const eraser = { tab: '', name: '', data: null, undo: [] };
-const ERASE_UNDO = 20; // each step holds a full RGBA copy of the image
-
-function openEraser(tab, name, img) {
-  const c = $('erase-canvas');
-  c.width = img.naturalWidth;
-  c.height = img.naturalHeight;
-  const ctx = c.getContext('2d');
-  ctx.drawImage(img, 0, 0);
-  Object.assign(eraser, { tab, name, data: ctx.getImageData(0, 0, c.width, c.height), undo: [] });
-  $('erase-undo').disabled = true;
-  $('eraser').hidden = false;
-  layoutEraser();
-}
-
-function closeEraser() {
-  $('eraser').hidden = true;
-  Object.assign(eraser, { data: null, undo: [] });
-  const c = $('erase-canvas');
-  c.width = c.height = 0; // frees the canvas pixels
-}
-
-function layoutEraser() {
-  const c = $('erase-canvas');
-  const stage = $('erase-stage').getBoundingClientRect();
-  const s = Math.min(stage.width / c.width, stage.height / c.height);
-  Object.assign(c.style, {
-    width: c.width * s + 'px', height: c.height * s + 'px',
-    left: (stage.width - c.width * s) / 2 + 'px', top: (stage.height - c.height * s) / 2 + 'px',
-  });
-}
-
-$('erase-canvas').onclick = (e) => {
-  const c = e.currentTarget, r = c.getBoundingClientRect();
-  const x = clamp(Math.floor((e.clientX - r.left) * c.width / r.width), 0, c.width - 1);
-  const y = clamp(Math.floor((e.clientY - r.top) * c.height / r.height), 0, c.height - 1);
-  const { data } = eraser.data;
-  // Already transparent: nothing to erase, so no undo copy either.
-  if (data[(y * c.width + x) * 4 + 3] === 0) return;
-  const before = new Uint8ClampedArray(data);
-  if (!eraseAt(eraser.data, x, y, settings.tol)) return;
-  if (eraser.undo.push(before) > ERASE_UNDO) eraser.undo.shift();
-  $('erase-undo').disabled = false;
-  c.getContext('2d').putImageData(eraser.data, 0, 0);
-};
-
-$('erase-undo').onclick = () => {
-  const prev = eraser.undo.pop();
-  if (!prev) return;
-  eraser.data.data.set(prev);
-  $('erase-canvas').getContext('2d').putImageData(eraser.data, 0, 0);
-  $('erase-undo').disabled = !eraser.undo.length;
-};
-
-$('erase-cancel').onclick = closeEraser;
-
-$('erase-new').onclick = () => run(async () => {
-  await saveImage(eraser.tab, await pngBytes($('erase-canvas')));
-  closeEraser();
-  await refresh();
-  toast('새 이미지로 저장했어요');
-});
-$('erase-overwrite').onclick = () => run(async () => {
-  await replaceImage(eraser.tab, eraser.name, await pngBytes($('erase-canvas')));
-  closeEraser();
-  await refresh();
-  toast('투명 처리해서 덮어썼어요');
-});
 
 // ---------- copy / drag out ----------
 
@@ -1040,8 +823,8 @@ onSettingsChanged((prev) => {
 
 // ---------- window-wide input ----------
 
-// One key handler so overlays close in order: chooser, then crop/erase, then
-// the menu, then multi-select. Capture phase: it runs before any focused control.
+// One key handler so overlays close in order: chooser, then the menu, then
+// multi-select. Capture phase: it runs before any focused control.
 addEventListener('keydown', (e) => {
   if (!$('chooser').hidden) {
     if (e.key === 'Escape') {
@@ -1059,19 +842,13 @@ addEventListener('keydown', (e) => {
     return;
   }
   if (e.key !== 'Escape') return;
-  if (!$('cropper').hidden) closeCropper();
-  else if (!$('eraser').hidden) closeEraser();
-  else if (!$('menu').hidden) hideMenu();
+  if (!$('menu').hidden) hideMenu();
   else if (selection) endSelection();
 }, true);
 
 // Clicks inside the menu (its scrollbar) keep it open; its items close it themselves.
 addEventListener('click', (e) => { if (!e.target.closest('#menu')) hideMenu(); });
 addEventListener('blur', () => { hideMenu(); hidePeek(); });
-addEventListener('resize', () => {
-  if (!$('cropper').hidden) layoutCrop();
-  if (!$('eraser').hidden) layoutEraser();
-});
 addEventListener('pointerdown', () => { dragged = false; draggingOut = false; }, true);
 addEventListener('pointerup', () => { clearTimeout(pressTimer); dragFrom = null; });
 addEventListener('pointermove', startDragOut);

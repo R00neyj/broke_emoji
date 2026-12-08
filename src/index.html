@@ -46,41 +46,6 @@
     <button id="sel-done" type="button" class="primary">완료</button>
   </div>
 
-  <section id="cropper" class="cropper" hidden>
-    <div id="crop-stage" class="crop-stage">
-      <img id="crop-img" alt="">
-      <div id="crop-box" class="crop-box">
-        <div class="crop-handle" data-dir="n"></div>
-        <div class="crop-handle" data-dir="s"></div>
-        <div class="crop-handle" data-dir="w"></div>
-        <div class="crop-handle" data-dir="e"></div>
-        <div class="crop-handle" data-dir="nw"></div>
-        <div class="crop-handle" data-dir="ne"></div>
-        <div class="crop-handle" data-dir="sw"></div>
-        <div class="crop-handle" data-dir="se"></div>
-      </div>
-    </div>
-    <div class="crop-bar">
-      <label><input id="crop-square" type="checkbox" checked> 정사각형</label>
-      <span class="spacer"></span>
-      <button id="crop-cancel" type="button">취소</button>
-      <button id="crop-new" type="button">새로 저장</button>
-      <button id="crop-overwrite" type="button" class="primary">덮어쓰기</button>
-    </div>
-  </section>
-
-  <section id="eraser" class="cropper" hidden>
-    <div id="erase-stage" class="crop-stage"><canvas id="erase-canvas" class="erase-canvas"></canvas></div>
-    <div class="crop-bar">
-      <span class="hint">지울 곳을 클릭</span>
-      <button id="erase-undo" type="button" disabled>되돌리기</button>
-      <span class="spacer"></span>
-      <button id="erase-cancel" type="button">취소</button>
-      <button id="erase-new" type="button">새로 저장</button>
-      <button id="erase-overwrite" type="button" class="primary">덮어쓰기</button>
-    </div>
-  </section>
-
   <section id="chooser" class="cropper chooser" hidden>
     <div class="choose-body">
       <p class="choose-title">배경을 지울까요?</p>

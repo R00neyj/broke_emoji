@@ -10,10 +10,10 @@ const appWindow = window.__TAURI__.window.getCurrentWindow();
 // Settings format version. Bump it (with a step in normalizeSettings) when a
 // release has to reset a saved value once; the user's later choice then sticks.
 const SCHEMA = 1;
-const DEFAULTS = { bg: '#bacee0', size: 120, pad: 0, fit: 'contain', sharpen: 35, removeBg: 'ask', tol: 24, dock: false, dockSide: 'right', autostart: false, updateCheck: false, dir: '', theme: 'system', packRows: 2, schema: SCHEMA };
+const DEFAULTS = { bg: '#bacee0', size: 120, pad: 0, fit: 'contain', sharpen: 35, removeBg: 'ask', tol: 24, dock: false, dockSide: 'right', autostart: false, updateCheck: false, dir: '', theme: 'system', packRows: 2, editorW: 720, editorH: 720, brush: 20, schema: SCHEMA };
 const ENUMS = { fit: ['contain', 'cover', 'original'], theme: ['system', 'light', 'dark'], dockSide: ['right', 'left'], removeBg: ['ask', 'always', 'never'] };
 // Inclusive ranges; the settings inputs clamp to the same bounds.
-const RANGES = { size: [32, 1024], pad: [0, 40], sharpen: [0, 100], tol: [0, 128], packRows: [1, 3] };
+const RANGES = { size: [32, 1024], pad: [0, 40], sharpen: [0, 100], tol: [0, 128], packRows: [1, 3], editorW: [400, 4000], editorH: [360, 4000], brush: [1, 150] };
 const HEX = /^#[0-9a-f]{6}$/i;
 
 // Keeps only known keys with valid values; anything else falls back to the default,
@@ -134,3 +134,22 @@ async function checkUpdate() {
   const tag = (await res.json()).tag_name;
   return isNewer(tag, await window.__TAURI__.app.getVersion()) ? tag : '';
 }
+
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+
+// ---------- canvas ----------
+// (tests/original-size.browser.py loads this section from here to the end of the file.)
+
+const canvasOf = (w, h) => {
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  return c;
+};
+const pngBlob = (c) => new Promise((res) => c.toBlob(res, 'image/png'));
+const pngBytes = async (c) => new Uint8Array(await (await pngBlob(c)).arrayBuffer());
+
+// Raw request body with names in headers: no per-byte JSON serialization.
+const savePng = (tab, png) => invoke('save_image', png, { headers: { tab: encodeURIComponent(tab) } });
+const replacePng = (tab, name, png) =>
+  invoke('replace_image', png, { headers: { tab: encodeURIComponent(tab), name: encodeURIComponent(name) } });

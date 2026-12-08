@@ -23,7 +23,7 @@ mod dock;
 use serde::Serialize;
 use tauri::{
     ipc::{InvokeBody, Request, Response},
-    Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
+    Emitter, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
 };
 
 const APP_NAME: &str = "거지티콘";
@@ -53,6 +53,14 @@ static NAMING: Mutex<()> = Mutex::new(());
 struct Tab {
     name: String,
     files: Vec<String>,
+}
+
+/// Image the editor window works on; `mode` is "crop" or "erase".
+#[derive(Serialize, Clone)]
+struct EditTarget {
+    mode: String,
+    tab: String,
+    name: String,
 }
 
 fn err(e: impl ToString) -> String {
@@ -723,6 +731,54 @@ async fn open_settings(app: tauri::AppHandle, data: State<'_, DataDir>) -> Resul
         .map_err(err)
 }
 
+/// Opens the crop / erase editor (`editor.html`) for one image in its own window, so a
+/// small docked gallery need not be resized for editing. An open editor is retargeted
+/// through the `editor-open` event (it asks first when it has unsaved edits).
+/// `width`/`height`: the size the editor was last left at (kept in settings).
+#[tauri::command]
+async fn open_editor(
+    app: tauri::AppHandle,
+    data: State<'_, DataDir>,
+    mode: String,
+    tab: String,
+    name: String,
+    width: f64,
+    height: f64,
+) -> Result<(), String> {
+    if mode != "crop" && mode != "erase" {
+        return Err("알 수 없는 편집 방식이에요".into());
+    }
+    if !tab.is_empty() {
+        plain(&tab)?;
+    }
+    plain(&name)?;
+    if let Some(w) = app.get_webview_window("editor") {
+        let _ = w.unminimize();
+        w.set_focus().map_err(err)?;
+        return w.emit("editor-open", EditTarget { mode, tab, name }).map_err(err);
+    }
+    let settings = fs::read_to_string(data.0.join("settings.json")).unwrap_or_default();
+    let mut builder = WebviewWindowBuilder::new(&app, "editor", WebviewUrl::App("editor.html".into()));
+    // Owned by the gallery window so it stays above it (also when docked over KakaoTalk).
+    if let Some(main) = app.get_webview_window("main") {
+        builder = builder.parent(&main).map_err(err)?;
+    }
+    builder
+        .title(format!("{APP_NAME} 편집"))
+        .inner_size(width, height)
+        .min_inner_size(400.0, 360.0)
+        .center()
+        .disable_drag_drop_handler()
+        // Must match the main window: WebView2 allows one profile per process.
+        .data_directory(data.0.join("webview"))
+        .initialization_script(format!(
+            "window.__SETTINGS__ = {settings:?}; window.__EDIT__ = {{ mode: {mode:?}, tab: {tab:?}, name: {name:?} }};"
+        ))
+        .build()
+        .map(|_| ())
+        .map_err(err)
+}
+
 /// Allows one instance: a second launch brings the running one to the front
 /// (it may be hidden in the tray) and returns false.
 fn single_instance() -> bool {
@@ -811,6 +867,7 @@ fn main() {
             set_dock,
             set_autostart,
             open_settings,
+            open_editor,
             install_update
         ])
         .setup(move |app| {

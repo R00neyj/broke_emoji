@@ -380,10 +380,37 @@ body:has(.selectbar:not([hidden])) .toast { bottom: 60px; }
 }
 .crop-bar .primary { background: var(--fg); border-color: var(--fg); color: var(--bg); }
 .crop-bar button:disabled { opacity: .4; }
-.crop-bar .hint { color: var(--muted); font-size: 12px; opacity: .7; }
-.erase-canvas { position: absolute; background: var(--chat-bg); cursor: crosshair; image-rendering: pixelated; }
+.crop-bar .hint { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 12px; opacity: .7; }
 
-/* Background chooser on import; above crop/erase in case a paste lands there. */
+/* ---------- editor window (editor.html): erase tools ---------- */
+
+.erase-tools { flex-wrap: wrap; border-top: 0; border-bottom: 1px solid var(--line); }
+.seg { display: inline-flex; }
+.crop-bar .seg button { border-radius: 0; margin-left: -1px; }
+.crop-bar .seg button:first-child { border-radius: 6px 0 0 6px; margin-left: 0; }
+.crop-bar .seg button:last-child { border-radius: 0 6px 6px 0; }
+.crop-bar .seg button.on { position: relative; background: var(--fg); border-color: var(--fg); color: var(--bg); }
+.brush { display: inline-flex; align-items: center; gap: 6px; margin-left: 6px; }
+.brush input { width: 110px; accent-color: var(--accent); }
+.brush output { width: 38px; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+#zoom-fit { min-width: 56px; font-variant-numeric: tabular-nums; }
+
+.erase-stage { margin: 0; background: var(--line-soft); cursor: crosshair; touch-action: none; }
+.erase-stage.brush-mode { cursor: none; }
+.erase-stage.pan-ready { cursor: grab; }
+.erase-stage.panning { cursor: grabbing; }
+.erase-canvas { position: absolute; background: var(--chat-bg); image-rendering: pixelated; }
+/* Brush outline: white ring with a dark edge, readable on any image. */
+.brush-cursor {
+  position: absolute;
+  border: 1px solid #fff;
+  border-radius: 50%;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, .6);
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+}
+
+/* Background chooser on import (gallery window), above the other overlays. */
 .chooser { z-index: 16; }
 .choose-body { flex: 1; min-height: 0; display: flex; flex-direction: column; justify-content: center; gap: 10px; padding: 12px; }
 .choose-title { margin: 0; text-align: center; font-size: 14px; }

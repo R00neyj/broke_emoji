@@ -8,14 +8,17 @@ from playwright.sync_api import sync_playwright
 
 ROOT = Path(__file__).resolve().parents[1]
 source = (ROOT / 'src/main.js').read_text(encoding='utf-8')
-# canvasOf, pngBytes, halveTowards, composite, prepareImage, storedPng.
+common = (ROOT / 'src/common.js').read_text(encoding='utf-8')
+# canvasOf, pngBlob, pngBytes (shared with the editor window).
+canvas = common[common.index('// ---------- canvas ----------'):]
+# halveTowards, composite, prepareImage, storedPng.
 pipeline = source[source.index('// ---------- image pipeline ----------'):source.index('// ---------- gallery files ----------')]
 
 with sync_playwright() as p:
     browser = p.chromium.launch(channel='msedge', headless=True)
     page = browser.new_page()
     page.add_script_tag(content=(ROOT / 'src/imaging.js').read_text(encoding='utf-8'))
-    page.add_script_tag(content='const { removeBackground, alphaBBox, fitBox, sharpen } = window.imaging; const STORE_MAX = 360, ORIGINAL_MAX = 1024; let settings;\n' + pipeline)
+    page.add_script_tag(content='const { removeBackground, alphaBBox, fitBox, sharpen } = window.imaging; const STORE_MAX = 360, ORIGINAL_MAX = 1024; let settings;\n' + canvas + pipeline)
     results = page.evaluate('''async () => {
       const results = [];
       function check(ok, message) { if (!ok) throw new Error(message); }

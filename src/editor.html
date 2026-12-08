@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>거지티콘 편집</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <section id="cropper" class="cropper" hidden>
+    <div id="crop-stage" class="crop-stage">
+      <img id="crop-img" alt="">
+      <div id="crop-box" class="crop-box">
+        <div class="crop-handle" data-dir="n"></div>
+        <div class="crop-handle" data-dir="s"></div>
+        <div class="crop-handle" data-dir="w"></div>
+        <div class="crop-handle" data-dir="e"></div>
+        <div class="crop-handle" data-dir="nw"></div>
+        <div class="crop-handle" data-dir="ne"></div>
+        <div class="crop-handle" data-dir="sw"></div>
+        <div class="crop-handle" data-dir="se"></div>
+      </div>
+    </div>
+    <div class="crop-bar">
+      <label><input id="crop-square" type="checkbox" checked> 정사각형</label>
+      <span class="spacer"></span>
+      <button id="crop-cancel" type="button">취소</button>
+      <button id="crop-new" type="button">새로 저장</button>
+      <button id="crop-overwrite" type="button" class="primary">덮어쓰기</button>
+    </div>
+  </section>
+
+  <section id="eraser" class="cropper" hidden>
+    <div class="crop-bar erase-tools">
+      <span class="seg">
+        <button type="button" data-tool="wand" title="클릭한 곳과 이어진 비슷한 색을 지워요 (허용 오차는 설정값)">마법봉</button>
+        <button type="button" data-tool="erase" title="끄는 곳을 지워요">지우개</button>
+        <button type="button" data-tool="restore" title="지운 곳을 원래대로 되살려요">복원</button>
+      </span>
+      <label id="brush-row" class="brush" title="브러시 크기 ( [ / ] )"><input id="brush-size" type="range" min="1" max="150" step="1"><output id="brush-value"></output></label>
+      <span class="spacer"></span>
+      <button id="erase-undo" type="button" title="되돌리기 (Ctrl+Z)" disabled>되돌리기</button>
+      <button id="zoom-fit" type="button" title="화면에 맞추기"></button>
+    </div>
+    <div id="erase-stage" class="crop-stage erase-stage">
+      <canvas id="erase-canvas" class="erase-canvas"></canvas>
+      <div id="brush-cursor" class="brush-cursor" hidden></div>
+    </div>
+    <div class="crop-bar">
+      <span id="erase-hint" class="hint"></span>
+      <button id="erase-cancel" type="button">취소</button>
+      <button id="erase-new" type="button">새로 저장</button>
+      <button id="erase-overwrite" type="button" class="primary">덮어쓰기</button>
+    </div>
+  </section>
+
+  <div id="toast" class="toast" hidden></div>
+
+  <script src="common.js"></script>
+  <script src="imaging.js"></script>
+  <script src="editor.js"></script>
+</body>
+</html>
