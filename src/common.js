@@ -7,7 +7,10 @@ const { invoke } = window.__TAURI__.core;
 const { emit, listen } = window.__TAURI__.event;
 const appWindow = window.__TAURI__.window.getCurrentWindow();
 
-const DEFAULTS = { bg: '#bacee0', size: 120, pad: 0, fit: 'contain', sharpen: 35, removeBg: 'ask', tol: 24, dock: false, dockSide: 'right', autostart: false, updateCheck: false, dir: '', theme: 'system', packRows: 2 };
+// Settings format version. Bump it (with a step in normalizeSettings) when a
+// release has to reset a saved value once; the user's later choice then sticks.
+const SCHEMA = 1;
+const DEFAULTS = { bg: '#bacee0', size: 120, pad: 0, fit: 'contain', sharpen: 35, removeBg: 'ask', tol: 24, dock: false, dockSide: 'right', autostart: false, updateCheck: false, dir: '', theme: 'system', packRows: 2, schema: SCHEMA };
 const ENUMS = { fit: ['contain', 'cover', 'original'], theme: ['system', 'light', 'dark'], dockSide: ['right', 'left'], removeBg: ['ask', 'always', 'never'] };
 // Inclusive ranges; the settings inputs clamp to the same bounds.
 const RANGES = { size: [32, 1024], pad: [0, 40], sharpen: [0, 100], tol: [0, 128], packRows: [1, 3] };
@@ -19,9 +22,7 @@ function normalizeSettings(raw) {
   const v = raw && typeof raw === 'object' ? raw : {};
   const s = { ...DEFAULTS };
   for (const key of Object.keys(DEFAULTS)) {
-    let x = v[key];
-    // removeBg was a checkbox: "on" now asks per image, "off" never removes.
-    if (key === 'removeBg' && typeof x === 'boolean') x = x ? 'ask' : 'never';
+    const x = v[key];
     if (ENUMS[key]) {
       if (ENUMS[key].includes(x)) s[key] = x;
     } else if (RANGES[key]) {
@@ -33,6 +34,10 @@ function normalizeSettings(raw) {
       s[key] = x;
     }
   }
+  // Schema 1: everyone starts again from asking before background removal
+  // (this also replaces the old checkbox values true/false).
+  if (!(v.schema >= 1)) s.removeBg = 'ask';
+  s.schema = SCHEMA;
   return s;
 }
 
@@ -45,7 +50,10 @@ function parseSettings(text) {
 }
 
 // settings.json next to the exe, injected by the backend before this script runs.
-const settings = normalizeSettings(parseSettings(window.__SETTINGS__));
+const savedSettings = parseSettings(window.__SETTINGS__);
+const settings = normalizeSettings(savedSettings);
+// The gallery saves once after a schema step, so the reset is not applied again.
+const settingsMigrated = !(savedSettings?.schema >= SCHEMA);
 
 // Persists and tells the other window (gallery ⇄ settings) to re-sync.
 const saveSettings = () => invoke('save_settings', { json: JSON.stringify(settings, null, 2) })

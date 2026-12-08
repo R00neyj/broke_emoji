@@ -1098,6 +1098,8 @@ addEventListener('drop', (e) => {
 
 (async () => {
   applyLook();
+  // Persist a schema step right away so it runs only once (see common.js).
+  if (settingsMigrated) saveSettings();
   showDock();
   await run(async () => {
     try {
