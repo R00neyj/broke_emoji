@@ -1,22 +1,35 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(not(windows))]
+compile_error!("거지티콘 runs on Windows only (KakaoTalk PC docking, Win32 clipboard, tray and registry).");
+
 use std::{
     borrow::Cow,
     collections::hash_map::DefaultHasher,
     fs,
     hash::{Hash, Hasher},
+    io::Write,
+    os::windows::process::CommandExt,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Mutex,
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
-#[cfg(windows)]
 mod dock;
 
 use serde::Serialize;
-use tauri::{ipc::Response, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use tauri::{
+    ipc::{InvokeBody, Request, Response},
+    Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
+};
 
 const APP_NAME: &str = "거지티콘";
+/// Single-instance mutex name and main window class. Debug builds use their own, so
+/// `npm run dev` can run next to an installed copy.
+const INSTANCE: &str = if cfg!(debug_assertions) { "com.yoonjinwon.makeemoji.dev" } else { "com.yoonjinwon.makeemoji" };
 /// Argument of the Run-key command: start hidden until a KakaoTalk chat room opens.
 const AUTOSTART_ARG: &str = "--autostart";
 /// Argument of a freshly swapped portable exe: wait for the old process to release the instance mutex.
@@ -29,7 +42,12 @@ struct DataDir(PathBuf);
 
 /// Gallery root folder. The folder contents are the only state:
 /// PNGs in the root form the default tab, each subfolder is another tab.
+/// Commands that touch it run on the async runtime (`command(async)`), not the main thread,
+/// so a large or slow (network) folder never stalls the UI or the dock's window moves.
 struct Gallery(Mutex<PathBuf>);
+
+/// Held while a free file name is picked and taken (save, move): those commands run concurrently.
+static NAMING: Mutex<()> = Mutex::new(());
 
 #[derive(Serialize)]
 struct Tab {
@@ -41,11 +59,25 @@ fn err(e: impl ToString) -> String {
     e.to_string()
 }
 
-/// Accepts a single plain path component only (no separators, no `.`/`..`).
+/// NUL-terminated UTF-16 for Win32 calls.
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Startup failure. Release builds have no console and abort on panic, so a panic would
+/// end the app without a word.
+fn fail(message: &str) -> ! {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+    // SAFETY: NUL-terminated UTF-16 buffers outlive the call.
+    unsafe { MessageBoxW(std::ptr::null_mut(), wide(message).as_ptr(), wide(APP_NAME).as_ptr(), MB_OK | MB_ICONERROR) };
+    std::process::exit(1);
+}
+
+/// Accepts a single plain path component only: no separators, nothing Win32 would rewrite
+/// (it drops a trailing `.` or space, so `abc.` would land in `abc`; this also rules out `.`/`..`).
 fn plain(name: &str) -> Result<&str, String> {
     let bad = name.is_empty()
-        || name == "."
-        || name == ".."
+        || name.ends_with(['.', ' '])
         || name
             .chars()
             .any(|c| matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control());
@@ -82,10 +114,74 @@ fn png_files(dir: &Path) -> Vec<String> {
     files
 }
 
+/// First free `<millis>.png` name in `dir`; callers hold `NAMING` until they take it.
+fn free_png(dir: &Path) -> Result<String, String> {
+    let mut stamp = SystemTime::now().duration_since(UNIX_EPOCH).map_err(err)?.as_millis();
+    loop {
+        let name = format!("{stamp}.png");
+        if !dir.join(&name).exists() {
+            return Ok(name);
+        }
+        stamp += 1;
+    }
+}
+
+/// Writes to a temp file beside `path`, then renames it over `path`, so a crash or a full disk
+/// never leaves a truncated file. The temp name ends in `.tmp`, never `.png`, so the gallery
+/// listing and fingerprint skip a leftover one; each call has its own because commands run
+/// concurrently.
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".{}.tmp", NEXT.fetch_add(1, Ordering::Relaxed)));
+    let tmp = PathBuf::from(tmp);
+    let written = fs::File::create(&tmp)
+        .and_then(|mut f| {
+            f.write_all(bytes)?;
+            f.sync_all()
+        })
+        .and_then(|()| fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written.map_err(err)
+}
+
+/// Body of a raw-body request (`invoke(cmd, uint8Array, …)`): no per-byte JSON serialization.
+fn raw_body<'a>(request: &'a Request<'_>) -> Result<&'a [u8], String> {
+    match request.body() {
+        InvokeBody::Raw(bytes) => Ok(bytes),
+        _ => Err("이미지 데이터가 없어요".into()),
+    }
+}
+
+/// Header of a raw-body request, percent-decoded as UTF-8 (the page sends `encodeURIComponent`
+/// values, since header values are ASCII only). `None` when absent.
+fn header(request: &Request<'_>, key: &str) -> Result<Option<String>, String> {
+    let Some(value) = request.headers().get(key) else { return Ok(None) };
+    let s = value.as_bytes();
+    let hex = |i: usize| s.get(i).and_then(|&b| (b as char).to_digit(16));
+    let mut out = Vec::with_capacity(s.len());
+    let mut i = 0;
+    while i < s.len() {
+        if s[i] == b'%' {
+            let (Some(hi), Some(lo)) = (hex(i + 1), hex(i + 2)) else {
+                return Err(format!("잘못된 {key} 값"));
+            };
+            out.push((hi * 16 + lo) as u8);
+            i += 3;
+        } else {
+            out.push(s[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map(Some).map_err(err)
+}
+
 /// Sets the gallery folder, creating it if needed. Empty means `<data>/gallery`;
 /// relative paths resolve against the data folder so the app stays portable.
 /// Returns the path as it should be shown/saved (relative when inside the data folder).
-#[tauri::command]
+#[tauri::command(async)]
 fn open_gallery(data: State<DataDir>, state: State<Gallery>, dir: Option<String>) -> Result<String, String> {
     let dir = dir
         .map(|d| d.trim().to_owned())
@@ -93,6 +189,12 @@ fn open_gallery(data: State<DataDir>, state: State<Gallery>, dir: Option<String>
         .unwrap_or_else(|| "gallery".into());
     let path = data.0.join(&dir);
     fs::create_dir_all(&path).map_err(err)?;
+    // The data folder, a folder holding it, or its `drag`/`webview` folders would show app
+    // files as tabs (and `drag` is emptied on every start).
+    let (real, data_real) = (fs::canonicalize(&path).map_err(err)?, fs::canonicalize(&data.0).map_err(err)?);
+    if data_real.starts_with(&real) || ["drag", "webview"].iter().any(|d| real.starts_with(data_real.join(d))) {
+        return Err("앱 데이터 폴더와 겹치는 폴더는 갤러리로 쓸 수 없어요".into());
+    }
     let shown = match path.strip_prefix(&data.0) {
         Ok(rel) => rel.to_string_lossy().into_owned(),
         Err(_) => path.to_string_lossy().into_owned(),
@@ -101,12 +203,13 @@ fn open_gallery(data: State<DataDir>, state: State<Gallery>, dir: Option<String>
     Ok(shown)
 }
 
+/// Stays on the main thread: saves from one window then land in the order they were sent.
 #[tauri::command]
 fn save_settings(data: State<DataDir>, json: String) -> Result<(), String> {
-    fs::write(data.0.join("settings.json"), json).map_err(err)
+    write_atomic(&data.0.join("settings.json"), json.as_bytes())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_tabs(state: State<Gallery>) -> Result<Vec<Tab>, String> {
     let root = root(&state);
     let mut tabs = vec![Tab {
@@ -130,7 +233,7 @@ fn list_tabs(state: State<Gallery>) -> Result<Vec<Tab>, String> {
 /// Fingerprint of the gallery (tab folders plus PNG names, sizes, mtimes). The UI
 /// polls it to pick up changes made outside the app, e.g. files copied in via
 /// Explorer. A string because a u64 does not fit a JS number.
-#[tauri::command]
+#[tauri::command(async)]
 fn gallery_stamp(state: State<Gallery>) -> String {
     let mut h = DefaultHasher::new();
     hash_dir(&root(&state), &mut h, true);
@@ -157,83 +260,86 @@ fn hash_dir(dir: &Path, h: &mut DefaultHasher, tabs: bool) {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn read_image(state: State<Gallery>, tab: String, name: String) -> Result<Response, String> {
     let path = tab_dir(root(&state), &tab)?.join(plain(&name)?);
     Ok(Response::new(fs::read(path).map_err(err)?))
 }
 
-/// Saves already-processed PNG bytes into the tab folder; returns the new file name.
-#[tauri::command]
-fn save_image(state: State<Gallery>, tab: String, bytes: Vec<u8>) -> Result<String, String> {
-    let dir = tab_dir(root(&state), &tab)?;
-    let mut stamp = SystemTime::now().duration_since(UNIX_EPOCH).map_err(err)?.as_millis();
-    loop {
-        let name = format!("{stamp}.png");
-        let path = dir.join(&name);
-        if !path.exists() {
-            fs::write(path, bytes).map_err(err)?;
-            return Ok(name);
-        }
-        stamp += 1;
-    }
+/// Saves already-processed PNG bytes (raw body) into the tab folder (`tab` header, absent =
+/// root tab); returns the new file name.
+#[tauri::command(async)]
+fn save_image(state: State<Gallery>, request: Request<'_>) -> Result<String, String> {
+    let png = raw_body(&request)?;
+    let dir = tab_dir(root(&state), &header(&request, "tab")?.unwrap_or_default())?;
+    let _naming = NAMING.lock().unwrap();
+    let name = free_png(&dir)?;
+    write_atomic(&dir.join(&name), png)?;
+    Ok(name)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn delete_image(state: State<Gallery>, tab: String, name: String) -> Result<(), String> {
     fs::remove_file(tab_dir(root(&state), &tab)?.join(plain(&name)?)).map_err(err)
 }
 
-/// Overwrites an existing image (crop "덮어쓰기").
-#[tauri::command]
-fn replace_image(state: State<Gallery>, tab: String, name: String, bytes: Vec<u8>) -> Result<(), String> {
+/// Overwrites an existing image (crop/erase "덮어쓰기") with the raw body; `tab`/`name` headers.
+#[tauri::command(async)]
+fn replace_image(state: State<Gallery>, request: Request<'_>) -> Result<(), String> {
+    let png = raw_body(&request)?;
+    let tab = header(&request, "tab")?.unwrap_or_default();
+    let name = header(&request, "name")?.ok_or("이미지 이름이 없어요")?;
     let path = tab_dir(root(&state), &tab)?.join(plain(&name)?);
     if !path.is_file() {
         return Err("원본 이미지가 없어요".into());
     }
-    fs::write(path, bytes).map_err(err)
+    write_atomic(&path, png)
 }
 
 /// Moves an image to another tab, renaming it if the name is taken there.
-#[tauri::command]
+#[tauri::command(async)]
 fn move_image(state: State<Gallery>, from: String, name: String, to: String) -> Result<(), String> {
     let root = root(&state);
     let src = tab_dir(root.clone(), &from)?.join(plain(&name)?);
     let dir = tab_dir(root, &to)?;
+    let _naming = NAMING.lock().unwrap();
     let mut dest = dir.join(&name);
-    let mut stamp = SystemTime::now().duration_since(UNIX_EPOCH).map_err(err)?.as_millis();
-    while dest.exists() {
-        dest = dir.join(format!("{stamp}.png"));
-        stamp += 1;
+    if dest.exists() {
+        dest = dir.join(free_png(&dir)?);
     }
     fs::rename(src, dest).map_err(err)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn create_tab(state: State<Gallery>, name: String) -> Result<(), String> {
     fs::create_dir(root(&state).join(plain(name.trim())?)).map_err(err)
 }
 
 /// Removes an empty tab folder only; non-empty folders are refused by the OS call.
-#[tauri::command]
+#[tauri::command(async)]
 fn delete_tab(state: State<Gallery>, name: String) -> Result<(), String> {
     fs::remove_dir(root(&state).join(plain(&name)?)).map_err(|_| "비어 있는 탭만 삭제할 수 있어요".to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn rename_tab(state: State<Gallery>, from: String, to: String) -> Result<(), String> {
     let root = root(&state);
-    let target = root.join(plain(to.trim())?);
-    if target.exists() {
+    let (from, to) = (plain(&from)?, plain(to.trim())?);
+    let target = root.join(to);
+    // Names are case-insensitive on disk: a case-only rename finds its own folder at `target`.
+    if from.to_lowercase() != to.to_lowercase() && target.exists() {
         return Err("같은 이름의 탭이 이미 있어요".into());
     }
-    fs::rename(root.join(plain(&from)?), target).map_err(err)
+    fs::rename(root.join(from), target).map_err(err)
 }
 
+/// Opens the gallery folder in Explorer, or the folder of `tab` when given (`""` = root tab).
 #[tauri::command]
-fn reveal_gallery(state: State<Gallery>) -> Result<(), String> {
+fn reveal_gallery(state: State<Gallery>, tab: Option<String>) -> Result<(), String> {
+    let dir = tab_dir(root(&state), tab.as_deref().unwrap_or(""))?;
     std::process::Command::new("explorer")
-        .arg(root(&state))
+        // Quoted as one argument: Explorer splits an unquoted path at commas.
+        .raw_arg(format!("\"{}\"", dir.display()))
         .spawn()
         .map(|_| ())
         .map_err(err)
@@ -244,7 +350,6 @@ fn reveal_gallery(state: State<Gallery>) -> Result<(), String> {
 /// `/R` relaunch). Portable exe (no `uninstall.exe` beside it): swaps itself with the release exe.
 /// Only `tag` is caller-supplied and must look like `v1.2.3`, so the URL can only point at this
 /// project's release assets. The download uses `curl.exe` (ships with Windows 10+), no extra crate.
-#[cfg(windows)]
 #[tauri::command]
 async fn install_update(app: tauri::AppHandle, tag: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || apply_update(&tag))
@@ -254,9 +359,8 @@ async fn install_update(app: tauri::AppHandle, tag: String) -> Result<(), String
     Ok(())
 }
 
-#[cfg(windows)]
 fn apply_update(tag: &str) -> Result<(), String> {
-    use std::{io::Read, os::windows::process::CommandExt, process::Command};
+    use std::{io::Read, process::Command};
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const DETACHED_PROCESS: u32 = 0x0000_0008;
 
@@ -287,7 +391,8 @@ fn apply_update(tag: &str) -> Result<(), String> {
         .join("System32")
         .join("curl.exe");
     let status = Command::new(curl)
-        .args(["-L", "-f", "-sS", "--max-time", "600", "-o"])
+        // HTTPS only, redirects included (GitHub serves assets from another host).
+        .args(["-L", "-f", "-sS", "--proto", "=https", "--proto-redir", "=https", "--max-time", "600", "-o"])
         .arg(&dest)
         .arg(format!("{RELEASE_DOWNLOAD}/{tag}/{asset}"))
         .creation_flags(CREATE_NO_WINDOW)
@@ -328,24 +433,16 @@ fn apply_update(tag: &str) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(not(windows))]
-#[tauri::command]
-fn install_update() -> Result<(), String> {
-    Err("Windows에서만 지원해요".into())
-}
-
 /// Puts an opaque RGBA bitmap on the clipboard as image data (not a file path).
 /// The pixels arrive as the raw request body; `width`/`height` as headers.
 #[tauri::command]
-fn copy_image(request: tauri::ipc::Request<'_>) -> Result<(), String> {
-    let tauri::ipc::InvokeBody::Raw(rgba) = request.body() else {
-        return Err("이미지 데이터가 없어요".into());
-    };
+fn copy_image(request: Request<'_>) -> Result<(), String> {
+    let rgba = raw_body(&request)?;
     let dim = |name: &str| {
         request.headers().get(name).and_then(|v| v.to_str().ok()?.parse::<usize>().ok()).ok_or("이미지 크기가 없어요")
     };
     let (width, height) = (dim("width")?, dim("height")?);
-    if rgba.len() != width * height * 4 {
+    if width.checked_mul(height).and_then(|n| n.checked_mul(4)) != Some(rgba.len()) {
         return Err("이미지 크기가 맞지 않아요".into());
     }
     arboard::Clipboard::new()
@@ -364,10 +461,8 @@ fn copy_image(request: tauri::ipc::Request<'_>) -> Result<(), String> {
 /// The drop target may read the file later (e.g. after a send confirmation), so
 /// files are only cleared on the next app start.
 #[tauri::command]
-fn start_drag(window: WebviewWindow, data: State<DataDir>, request: tauri::ipc::Request<'_>) -> Result<(), String> {
-    let tauri::ipc::InvokeBody::Raw(png) = request.body() else {
-        return Err("이미지 데이터가 없어요".into());
-    };
+fn start_drag(window: WebviewWindow, data: State<DataDir>, request: Request<'_>) -> Result<(), String> {
+    let png = raw_body(&request)?;
     let dir = data.0.join("drag");
     fs::create_dir_all(&dir).map_err(err)?;
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map_err(err)?.as_millis();
@@ -393,21 +488,14 @@ fn start_drag(window: WebviewWindow, data: State<DataDir>, request: tauri::ipc::
         .map_err(err)
 }
 
-#[cfg(windows)]
 fn key_down(vk: u16) -> bool {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
     // SAFETY: plain Win32 call without pointers.
     (unsafe { GetAsyncKeyState(vk as i32) } as u16) & 0x8000 != 0
 }
 
-#[cfg(windows)]
 fn left_button_down() -> bool {
     key_down(windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_LBUTTON)
-}
-
-#[cfg(not(windows))]
-fn left_button_down() -> bool {
-    true
 }
 
 /// Screen eyedropper. WebView2 exposes `EyeDropper` but `open()` aborts at once,
@@ -415,7 +503,6 @@ fn left_button_down() -> bool {
 /// `on_move`, returns it on the next left click, `None` on Esc or after 60 s.
 /// A small click-through swatch window follows the cursor so the user can see
 /// that picking is active. The click itself still reaches the window underneath.
-#[cfg(windows)]
 #[tauri::command]
 async fn pick_screen_color(
     app: tauri::AppHandle,
@@ -512,25 +599,16 @@ async fn pick_screen_color(
     result
 }
 
-#[cfg(not(windows))]
-#[tauri::command]
-async fn pick_screen_color() -> Result<Option<String>, String> {
-    Err("Windows에서만 지원해요".into())
-}
-
 /// Docks the gallery beside the active KakaoTalk chat room (`left`: preferred side).
-#[cfg(windows)]
 #[tauri::command]
 fn set_dock(on: bool, left: bool) {
     dock::set(on, left);
 }
 
-#[cfg(windows)]
 const TRAY_ID: &str = "main";
 
 /// Tray icon (open / quit): always present, keeps the app reachable while the
 /// gallery is hidden in the background.
-#[cfg(windows)]
 fn tray(app: &tauri::AppHandle) -> tauri::Result<()> {
     use tauri::{
         menu::{Menu, MenuItem},
@@ -562,7 +640,6 @@ fn tray(app: &tauri::AppHandle) -> tauri::Result<()> {
     builder.build(app).map(|_| ())
 }
 
-#[cfg(windows)]
 fn show_main(app: &tauri::AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.show();
@@ -571,18 +648,15 @@ fn show_main(app: &tauri::AppHandle) {
     }
 }
 
-#[cfg(windows)]
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 
 /// Starts the app at Windows sign-in (`HKCU\...\Run`, no admin needed) or stops it.
 /// The value is rewritten on every start while enabled, so a moved exe keeps working.
-#[cfg(windows)]
 #[tauri::command]
 fn set_autostart(on: bool) -> Result<(), String> {
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ,
     };
-    let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
     let (key_name, value_name) = (wide(RUN_KEY), wide(APP_NAME));
     // SAFETY: NUL-terminated UTF-16 buffers outlive the calls; `key` is closed below.
     unsafe {
@@ -610,20 +684,8 @@ fn set_autostart(on: bool) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(not(windows))]
-#[tauri::command]
-fn set_dock() -> Result<(), String> {
-    Err("Windows에서만 지원해요".into())
-}
-
-#[cfg(not(windows))]
-#[tauri::command]
-fn set_autostart() -> Result<(), String> {
-    Err("Windows에서만 지원해요".into())
-}
-
-/// Opens (or focuses) the separate settings window. It loads the same page in
-/// settings mode with the current settings.json; the windows sync via events.
+/// Opens (or focuses) the separate settings window (`settings.html`), handed the current
+/// settings.json; the windows sync via the `settings-changed` event.
 #[tauri::command]
 async fn open_settings(app: tauri::AppHandle, data: State<'_, DataDir>) -> Result<(), String> {
     if let Some(w) = app.get_webview_window("settings") {
@@ -631,22 +693,20 @@ async fn open_settings(app: tauri::AppHandle, data: State<'_, DataDir>) -> Resul
         return w.set_focus().map_err(err);
     }
     let settings = fs::read_to_string(data.0.join("settings.json")).unwrap_or_default();
-    let mut builder = WebviewWindowBuilder::new(&app, "settings", WebviewUrl::default());
+    let mut builder = WebviewWindowBuilder::new(&app, "settings", WebviewUrl::App("settings.html".into()));
     // Owned by the gallery window so it stays above it (also when docked over KakaoTalk).
     if let Some(main) = app.get_webview_window("main") {
         builder = builder.parent(&main).map_err(err)?;
     }
     builder
         .title(format!("{APP_NAME} 설정"))
-        // Tall enough to show every setting without scrolling (content ≈ 685px at 360 wide
-        // before the dock-side row was added; each extra row ≈ 40px, so 820 fits the
-        // dock-side, update-check checkbox and update status rows too).
+        // Most settings fit on a 1080p screen; the rest scrolls.
         .inner_size(360.0, 820.0)
         .min_inner_size(320.0, 400.0)
         .disable_drag_drop_handler()
         // Must match the main window: WebView2 allows one profile per process.
         .data_directory(data.0.join("webview"))
-        .initialization_script(&format!("window.__SETTINGS__ = {settings:?}; window.__MODE__ = 'settings';"))
+        .initialization_script(format!("window.__SETTINGS__ = {settings:?};"))
         .build()
         .map(|_| ())
         .map_err(err)
@@ -654,20 +714,19 @@ async fn open_settings(app: tauri::AppHandle, data: State<'_, DataDir>) -> Resul
 
 /// Allows one instance: a second launch brings the running one to the front
 /// (it may be hidden in the tray) and returns false.
-#[cfg(windows)]
 fn single_instance() -> bool {
     use windows_sys::Win32::{
         Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS},
         System::Threading::CreateMutexW,
         UI::WindowsAndMessaging::{FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW},
     };
-    let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let name = wide(INSTANCE);
     // After a portable self-update the old process is still exiting: retry for up to 5 s.
     let attempts = if std::env::args().any(|a| a == UPDATED_ARG) { 50 } else { 1 };
     // SAFETY: NUL-terminated UTF-16 buffers; the mutex handle is kept until exit on purpose.
     unsafe {
         for attempt in 1..=attempts {
-            let mutex = CreateMutexW(std::ptr::null(), 0, wide("com.yoonjinwon.makeemoji").as_ptr());
+            let mutex = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
             if GetLastError() != ERROR_ALREADY_EXISTS {
                 return true;
             }
@@ -677,7 +736,8 @@ fn single_instance() -> bool {
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
         }
-        let w = FindWindowW(std::ptr::null(), wide(APP_NAME).as_ptr());
+        // By window class: a title search could hit an Explorer window showing a "거지티콘" folder.
+        let w = FindWindowW(name.as_ptr(), std::ptr::null());
         if !w.is_null() {
             ShowWindow(w, SW_SHOW);
             ShowWindow(w, SW_RESTORE);
@@ -688,21 +748,31 @@ fn single_instance() -> bool {
 }
 
 fn main() {
-    #[cfg(windows)]
     if !single_instance() {
         return;
     }
     let hidden = std::env::args().any(|a| a == AUTOSTART_ARG);
-    let data = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|p| p.join(format!("{APP_NAME}_data"))))
-        .expect("cannot locate exe folder");
-    fs::create_dir_all(&data).expect("cannot create data folder");
+    let Ok(exe) = std::env::current_exe() else { fail("실행 파일 위치를 찾을 수 없어요.") };
+    let data = exe.with_file_name(format!("{APP_NAME}_data"));
+    if let Err(e) = fs::create_dir_all(&data) {
+        fail(&format!(
+            "데이터 폴더를 만들 수 없어요. {APP_NAME}.exe를 쓰기 권한이 있는 폴더로 옮겨 주세요.\n\n{}\n{e}",
+            data.display()
+        ));
+    }
     let _ = fs::remove_dir_all(data.join("drag"));
     // Leftover of a portable self-update (the old exe was renamed while it ran).
-    if let Ok(exe) = std::env::current_exe() {
-        let _ = fs::remove_file(exe.with_extension("exe.old"));
-    }
+    let _ = fs::remove_file(exe.with_extension("exe.old"));
+    // Installers downloaded by earlier updates (one still exiting goes on a later start).
+    std::thread::spawn(|| {
+        for e in fs::read_dir(std::env::temp_dir()).into_iter().flatten().flatten() {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("broke_emoji-") && name.ends_with("-setup.exe") {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+    });
     // Handed to the page before main.js runs; parsed (and validated) there.
     let settings = fs::read_to_string(data.join("settings.json")).unwrap_or_default();
 
@@ -735,17 +805,17 @@ fn main() {
             app.manage(DataDir(data));
             let main_window = WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
                 .title(APP_NAME)
+                // Found by class (not title) when a second launch shows this window.
+                .window_classname(INSTANCE)
                 // 4 × 70px cells + 3 × 10px gaps + 2 × 12px padding + 6px scrollbar.
                 .inner_size(340.0, 320.0)
                 .min_inner_size(340.0, 320.0)
                 .visible(!hidden)
                 .disable_drag_drop_handler()
                 .data_directory(webview_dir)
-                .initialization_script(&format!("window.__SETTINGS__ = {settings:?};"))
+                .initialization_script(format!("window.__SETTINGS__ = {settings:?};"))
                 .build()?;
-            #[cfg(windows)]
             tray(app.handle())?;
-            #[cfg(windows)]
             dock::start(main_window.hwnd()?.0, hidden);
             // Closing the gallery quits the app even if the settings window is open.
             let handle = app.handle().clone();
@@ -757,5 +827,5 @@ fn main() {
             Ok(())
         })
         .run(tauri::generate_context!())
-        .expect("failed to run 거지티콘");
+        .unwrap_or_else(|e| fail(&format!("{APP_NAME}을 시작할 수 없어요.\n\n{e}")));
 }

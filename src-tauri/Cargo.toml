@@ -1,6 +1,6 @@
 [package]
 name = "make_emoji"
-version = "0.3.7"
+version = "0.3.8"
 edition = "2021"
 
 [build-dependencies]
@@ -14,12 +14,11 @@ serde = { version = "1", features = ["derive"] }
 arboard = "3"
 # Native file drag-out (CF_HDROP) so images can be dropped into a KakaoTalk chat.
 drag = "2"
-
-[target.'cfg(windows)'.dependencies]
-# Left-button state check before a native drag, the screen color picker
-# (cursor position + screen pixel), and docking beside the KakaoTalk chat room
-# (WinEvent hooks, process name, window bounds), autostart (Run registry key)
-# and single-instance (named mutex). Already in the tree via tauri.
+# Windows only (main.rs refuses other targets). Left-button state check before a
+# native drag, the screen color picker (cursor position + screen pixel), docking
+# beside the KakaoTalk chat room (WinEvent hooks, process name, window bounds),
+# autostart (Run registry key), single-instance (named mutex, window lookup) and
+# the startup error box. Already in the tree via tauri.
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation",
   "Win32_Graphics_Dwm",

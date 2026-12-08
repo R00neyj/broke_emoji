@@ -16,13 +16,15 @@
   --accent: #4a6cf7;
   --accent-soft: #eef1fe;
   --overlay: rgba(255, 255, 255, .9);
+  --danger: #d9534f;
+  --cell-hover: #9aa6b8;
   color-scheme: light;
   font-family: "Malgun Gothic", "맑은 고딕", system-ui, sans-serif;
   font-size: 13px;
   color: var(--fg);
 }
 
-/* Set by main.js from the theme setting (system / light / dark). */
+/* Set by common.js from the theme setting (system / light / dark). */
 :root[data-theme=dark] {
   --bg: #1e1e1e;
   --fg: #e8e8e8;
@@ -39,6 +41,8 @@
   --accent: #7b93ff;
   --accent-soft: #2a3150;
   --overlay: rgba(30, 30, 30, .92);
+  --danger: #e0625e;
+  --cell-hover: #6d7889;
   color-scheme: dark;
 }
 
@@ -158,7 +162,7 @@ button { font: inherit; color: inherit; cursor: pointer; }
   overflow: hidden;
   transition: transform .08s;
 }
-.cell:hover { outline: 2px solid #9aa6b8; }
+.cell:hover { outline: 2px solid var(--cell-hover); }
 .cell:active { transform: scale(.96); }
 .cell img {
   position: absolute;
@@ -220,8 +224,11 @@ button { font: inherit; color: inherit; cursor: pointer; }
   color: #fff;
   text-align: center;
   box-shadow: 0 2px 8px rgba(0, 0, 0, .15);
+  /* Above every overlay (menu, crop/erase, chooser) so errors there stay visible; below the drop hint. */
+  z-index: 25;
+  pointer-events: none;
 }
-.toast.error { background: #d9534f; }
+.toast.error { background: var(--danger); }
 
 /* Multi-select actions; replaces the bottom area while selecting. */
 .selectbar {
@@ -247,15 +254,16 @@ button { font: inherit; color: inherit; cursor: pointer; }
   background: var(--button-bg);
 }
 .selectbar button:disabled { opacity: .4; cursor: default; }
-.selectbar .danger { color: #d9534f; }
+.selectbar .danger { color: var(--danger); }
 .selectbar .primary { background: var(--fg); border-color: var(--fg); color: var(--bg); }
 body:has(.selectbar:not([hidden])) .grid { padding-bottom: 60px; }
-.toast { z-index: 6; pointer-events: none; }
 body:has(.selectbar:not([hidden])) .toast { bottom: 60px; }
 
 .menu {
   position: fixed;
   min-width: 120px;
+  max-height: calc(100vh - 8px);
+  overflow-y: auto;
   padding: 4px 0;
   background: var(--bg);
   border: 1px solid var(--field-border);
@@ -263,6 +271,8 @@ body:has(.selectbar:not([hidden])) .toast { bottom: 60px; }
   box-shadow: 0 4px 14px rgba(0, 0, 0, .12);
   z-index: 20;
 }
+.menu::-webkit-scrollbar { width: 6px; }
+.menu::-webkit-scrollbar-thumb { background: var(--scroll); border-radius: 3px; }
 .menu button { display: block; width: 100%; padding: 7px 14px; border: 0; background: none; text-align: left; }
 .menu button:hover { background: var(--hover); }
 
@@ -329,8 +339,31 @@ body:has(.selectbar:not([hidden])) .toast { bottom: 60px; }
 }
 .crop-bar .primary { background: var(--fg); border-color: var(--fg); color: var(--bg); }
 .crop-bar button:disabled { opacity: .4; }
-.crop-bar .hint { color: var(--muted, inherit); font-size: 12px; opacity: .7; }
-.erase-canvas { position: absolute; cursor: crosshair; image-rendering: pixelated; }
+.crop-bar .hint { color: var(--muted); font-size: 12px; opacity: .7; }
+.erase-canvas { position: absolute; background: var(--chat-bg); cursor: crosshair; image-rendering: pixelated; }
+
+/* Background chooser on import; above crop/erase in case a paste lands there. */
+.chooser { z-index: 16; }
+.choose-body { flex: 1; min-height: 0; display: flex; flex-direction: column; justify-content: center; gap: 10px; padding: 12px; }
+.choose-title { margin: 0; text-align: center; font-size: 14px; }
+.choices { display: flex; gap: 10px; }
+.choice {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 8px;
+  border: 1px solid var(--field-border);
+  border-radius: 8px;
+  background: var(--button-bg);
+}
+.choice:hover { border-color: var(--accent); }
+.choice:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+.choice-img { width: 100%; height: 120px; border-radius: 4px; background: var(--chat-bg); overflow: hidden; }
+.choice-img canvas { display: block; width: 100%; height: 100%; object-fit: scale-down; }
+.choose-rest { display: flex; justify-content: center; align-items: center; gap: 4px; color: var(--muted); }
 
 .drop {
   position: fixed;
@@ -346,16 +379,9 @@ body:has(.selectbar:not([hidden])) .toast { bottom: 60px; }
   z-index: 30;
 }
 
-/* ---------- settings ---------- */
+/* ---------- settings window (settings.html) ---------- */
 
-.settings {
-  position: fixed;
-  inset: 0;
-  overflow-y: auto;
-  padding: 14px 16px;
-  background: var(--bg);
-  z-index: 10;
-}
+.settings { flex: 1; overflow-y: auto; padding: 14px 16px; }
 .settings h2 { font-size: 15px; font-weight: normal; margin: 0 0 12px; }
 
 .row {
@@ -384,7 +410,7 @@ input[type=text], input[type=number], select {
   font: inherit;
 }
 
-.settings button:not(.link) {
+.settings button {
   padding: 4px 10px;
   border: 1px solid var(--field-border);
   border-radius: 4px;
@@ -397,14 +423,10 @@ input[type=text], input[type=number], select {
 
 .presets { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; padding: 10px 0 4px; }
 /* Beats the generic `.settings button` styling. */
-.settings .presets button.preset {
+.settings .preset {
   aspect-ratio: 1;
   border: 1px solid rgba(0, 0, 0, .12);
   border-radius: 50%;
   padding: 0;
 }
-.settings .presets button.preset.on { outline: 2px solid var(--fg); outline-offset: 2px; }
-
-/* Separate settings window: only the settings panel, laid out as the page. */
-.settings-mode .top, .settings-mode .packs, .settings-mode .grid, .settings-mode .selectbar { display: none; }
-.settings-mode .settings { position: static; flex: 1; }
+.settings .preset.on { outline: 2px solid var(--fg); outline-offset: 2px; }

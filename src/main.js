@@ -1,73 +1,149 @@
 'use strict';
 
-const { invoke } = window.__TAURI__.core;
-const appWindow = window.__TAURI__.window.getCurrentWindow();
+// Gallery window (index.html). Settings, toast and look helpers come from common.js.
+
 const { removeBackground, eraseAt, alphaBBox, fitBox, sharpen } = window.imaging;
 
 // Imported images are stored at most this large: enough detail for an
 // original-size copy (ORIGINAL_MAX); normal copies shrink to the output size.
 const STORE_MAX = 1024;
-const KAKAO_DEFAULT_BG = '#bacee0';
-const DEFAULTS = { bg: KAKAO_DEFAULT_BG, size: 120, pad: 0, fit: 'contain', sharpen: 35, removeBg: true, tol: 24, dock: false, dockSide: 'right', autostart: false, updateCheck: false, dir: '', theme: 'system' };
-// settings.json next to the exe, injected by the backend before this script runs.
-const settings = { ...DEFAULTS, ...parseSettings(window.__SETTINGS__) };
-delete settings.pinned; // replaced by dock
-delete settings.background; // dock now always keeps the app in the tray
-function parseSettings(text) {
-  try {
-    const v = JSON.parse(text || '{}');
-    return v && typeof v === 'object' ? v : {};
-  } catch {
-    return {};
-  }
-}
-// Persists and tells the other window (gallery ⇄ settings) to re-sync.
-const saveSettings = () => invoke('save_settings', { json: JSON.stringify(settings, null, 2) })
-  .then(() => window.__TAURI__.event.emit('settings-changed', settings))
-  .catch((e) => toast(String(e), true));
-
-const $ = (id) => document.getElementById(id);
-const el = (tag, cls, text) => {
-  const e = document.createElement(tag);
-  if (cls) e.className = cls;
-  if (text != null) e.textContent = text;
-  return e;
-};
+// Longest side of an original-size copy/drag; the stored file keeps its size.
+const ORIGINAL_MAX = 1024;
 
 let tabs = [];
 let current = '';
 const urls = new Map(); // "tab/name" -> object URL of the full image (recently used only)
 const thumbs = new Map(); // "tab/name" -> promise of a thumbnail object URL
 
-// ---------- toast / menu ----------
+// ---------- menu ----------
 
-let toastTimer;
-function toast(msg, isError, ms) {
-  const t = $('toast');
-  t.textContent = msg;
-  t.classList.toggle('error', !!isError);
-  t.hidden = false;
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { t.hidden = true; }, ms ?? (isError ? 3500 : 1600));
-}
-
-function showMenu(x, y, items) {
+// `above`: (x, y) is the menu's bottom-left corner, e.g. over the select bar,
+// and the menu stays within the room above y. Long menus scroll (CSS overflow).
+function showMenu(x, y, items, above) {
   const m = $('menu');
   m.replaceChildren(...items.map(([label, fn]) => {
     const b = el('button', null, label);
     b.onclick = () => { hideMenu(); fn(); };
     return b;
   }));
+  m.style.maxHeight = above ? Math.max(120, y - 4) + 'px' : '';
   m.hidden = false;
-  m.style.left = Math.min(x, innerWidth - m.offsetWidth - 4) + 'px';
-  m.style.top = Math.min(y, innerHeight - m.offsetHeight - 4) + 'px';
+  m.scrollTop = 0;
+  const top = above ? y - m.offsetHeight : y;
+  m.style.left = Math.max(4, Math.min(x, innerWidth - m.offsetWidth - 4)) + 'px';
+  m.style.top = Math.max(4, Math.min(top, innerHeight - m.offsetHeight - 4)) + 'px';
 }
 const hideMenu = () => { $('menu').hidden = true; };
-addEventListener('click', hideMenu);
-addEventListener('blur', hideMenu);
-addEventListener('contextmenu', (e) => e.preventDefault());
 
-// ---------- gallery ----------
+// ---------- image pipeline ----------
+
+const canvasOf = (w, h) => {
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  return c;
+};
+const pngBlob = (c) => new Promise((res) => c.toBlob(res, 'image/png'));
+const pngBytes = async (c) => new Uint8Array(await (await pngBlob(c)).arrayBuffer());
+
+// One large drawImage downscale drops detail (thin lines alias or smear), so
+// halve repeatedly while the result stays at least the target size; the
+// caller's final draw then scales by less than 2×.
+function halveTowards(img, w, h, tw, th) {
+  let src = img;
+  while (w / 2 >= tw && h / 2 >= th) {
+    w = Math.round(w / 2);
+    h = Math.round(h / 2);
+    const t = canvasOf(w, h);
+    const tc = t.getContext('2d');
+    tc.imageSmoothingQuality = 'high';
+    tc.drawImage(src, 0, 0, w, h);
+    src = t;
+  }
+  return src;
+}
+
+// Composites the stored (transparent) image onto the chat background color so
+// KakaoTalk cannot add its own white/black backdrop.
+function composite(img, original = settings.fit === 'original') {
+  const w = img.naturalWidth;
+  const h = img.naturalHeight;
+  let cw, ch, r;
+  if (original) {
+    // "original": the stored image's own size, no canvas or padding; only images
+    // larger than ORIGINAL_MAX are scaled down so the clipboard bitmap stays small.
+    const s = Math.min(1, ORIGINAL_MAX / Math.max(w, h));
+    cw = Math.max(1, Math.round(w * s));
+    ch = Math.max(1, Math.round(h * s));
+    r = { x: 0, y: 0, w: cw, h: ch };
+  } else {
+    cw = ch = settings.size;
+    r = fitBox(w, h, cw, settings.pad, settings.fit === 'cover');
+  }
+  const c = canvasOf(cw, ch);
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = settings.bg;
+  ctx.fillRect(0, 0, cw, ch);
+  if (!original && settings.fit === 'cover') {
+    ctx.beginPath();
+    ctx.rect(r.clip.x, r.clip.y, r.clip.w, r.clip.h);
+    ctx.clip();
+  }
+  const shrunk = r.w < w;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(shrunk ? halveTowards(img, w, h, r.w, r.h) : img, r.x, r.y, r.w, r.h);
+  // Downscaling softens edges; an unsharp mask (strength set by the user)
+  // restores them. Flat areas (the chat background) are unchanged.
+  if (shrunk && settings.sharpen > 0) {
+    const id = ctx.getImageData(0, 0, cw, ch);
+    sharpen(id.data, cw, ch, settings.sharpen / 100);
+    ctx.putImageData(id, 0, 0);
+  }
+  return c;
+}
+
+// Decodes `blob`; `removed` is the background-removed version (trimmed unless
+// fit is "original"), or null when `remove` is off or finds no flat background.
+async function prepareImage(blob, remove) {
+  const bmp = await createImageBitmap(blob);
+  const original = canvasOf(bmp.width, bmp.height);
+  const ctx = original.getContext('2d');
+  ctx.drawImage(bmp, 0, 0);
+  bmp.close();
+  if (!remove) return { original, removed: null };
+
+  const data = ctx.getImageData(0, 0, original.width, original.height);
+  if (!removeBackground(data, settings.tol)) return { original, removed: null };
+  // Nothing opaque left (e.g. a frame around an already transparent inside).
+  const b = alphaBBox(data);
+  if (!b) return { original, removed: null };
+  let removed;
+  if (settings.fit === 'original') {
+    removed = canvasOf(data.width, data.height);
+    removed.getContext('2d').putImageData(data, 0, 0);
+  } else {
+    removed = canvasOf(b.w, b.h);
+    removed.getContext('2d').putImageData(data, -b.x, -b.y, b.x, b.y, b.w, b.h);
+  }
+  return { original, removed };
+}
+
+// PNG bytes as stored: longest side capped at STORE_MAX unless fit is "original".
+async function storedPng(c) {
+  const scale = settings.fit === 'original' ? 1 : Math.min(1, STORE_MAX / Math.max(c.width, c.height));
+  if (scale < 1) {
+    const w = Math.max(1, Math.round(c.width * scale));
+    const h = Math.max(1, Math.round(c.height * scale));
+    const t = canvasOf(w, h);
+    const ctx = t.getContext('2d');
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(halveTowards(c, c.width, c.height, w, h), 0, 0, w, h);
+    c = t;
+  }
+  return pngBytes(c);
+}
+
+// ---------- gallery files ----------
 
 // Cells and tab icons show thumbnails made in memory at the cell's size in
 // device pixels: stored images can be up to 1024 px, and decoding hundreds of
@@ -77,6 +153,7 @@ const THUMB_JOBS = 4; // full-size decodes at once while making thumbnails
 const FULL_CACHE = 24; // full images kept as object URLs, most recently used
 let thumbJobs = 0;
 const thumbQueue = [];
+const badThumbs = new Set(); // keys already reported, so a broken file is toasted once
 
 // Full-size object URL; the least recently used beyond FULL_CACHE are dropped.
 async function imageUrl(tab, name) {
@@ -116,6 +193,16 @@ function thumbUrl(tab, name) {
   return p;
 }
 
+// Sets `img` to the thumbnail; an unreadable file stays an empty cell.
+function showThumb(img, tab, name) {
+  thumbUrl(tab, name).then((u) => { img.src = u; }, (e) => {
+    const key = tab + '/' + name;
+    if (badThumbs.has(key)) return;
+    badThumbs.add(key);
+    toast(`${name}: ${e}`, true);
+  });
+}
+
 // Bounds how many full-size images are decoded at once for thumbnails.
 async function queueThumb(job) {
   while (thumbJobs >= THUMB_JOBS) await new Promise((res) => thumbQueue.push(res));
@@ -144,7 +231,7 @@ async function makeThumb(tab, name) {
   ctx.imageSmoothingQuality = 'high';
   ctx.drawImage(halveTowards(bmp, bmp.width, bmp.height, w, h), 0, 0, w, h);
   bmp.close();
-  return URL.createObjectURL(await new Promise((res) => c.toBlob(res, 'image/png')));
+  return URL.createObjectURL(await pngBlob(c));
 }
 
 // Drops cached images whose "tab/name" key passes `test` (all by default),
@@ -158,7 +245,21 @@ function forgetImages(test = () => true) {
   }
 }
 
-const showError = (e) => toast(String(e), true);
+// Set by our own image writes (which forget what they replace themselves), so
+// the poll noticing them refreshes without dropping every cached image.
+let ownWrite = false;
+
+// PNG sent as the raw body with names in headers: no per-byte JSON serialization.
+async function saveImage(tab, png) {
+  ownWrite = true;
+  return invoke('save_image', png, { headers: { tab: encodeURIComponent(tab) } });
+}
+
+async function replaceImage(tab, name, png) {
+  ownWrite = true;
+  await invoke('replace_image', png, { headers: { tab: encodeURIComponent(tab), name: encodeURIComponent(name) } });
+  forgetImages((key) => key === tab + '/' + name);
+}
 
 // Gallery fingerprint as of the last refresh; see the folder watch below.
 let stamp = '';
@@ -166,6 +267,7 @@ let stamp = '';
 async function refresh() {
   // Stamp before listing so a change landing in between is caught by the next poll.
   stamp = await invoke('gallery_stamp');
+  ownWrite = false;
   tabs = await invoke('list_tabs');
   if (!tabs.some((t) => t.name === current)) {
     current = '';
@@ -191,7 +293,7 @@ function watchGallery() {
     try {
       if (await invoke('gallery_stamp') === stamp) return;
       // Files may have been overwritten under the same name, so drop cached images.
-      forgetImages();
+      if (!ownWrite) forgetImages();
       await refresh();
     } catch {
       stamp = ''; // e.g. a file still being copied; retry on the next tick
@@ -201,6 +303,8 @@ function watchGallery() {
   }, WATCH_MS);
 }
 
+// ---------- tabs ----------
+
 async function renderPacks() {
   const nav = $('packs');
   const nodes = [];
@@ -209,12 +313,12 @@ async function renderPacks() {
     b.title = t.name || '기본';
     if (t.files.length) {
       const img = el('img');
-      thumbUrl(t.name, t.files[0]).then((u) => { img.src = u; }, showError);
+      showThumb(img, t.name, t.files[0]);
       b.append(img);
     } else {
       b.append(el('span', 'pack-text', (t.name || '기본').slice(0, 2)));
     }
-    b.onclick = () => { if (selection) endSelection(); current = t.name; refresh(); };
+    b.onclick = () => { if (selection) endSelection(); current = t.name; run(refresh); };
     if (t.name) {
       b.oncontextmenu = (e) => showMenu(e.clientX, e.clientY, [
         ['이름 변경', () => editTabName(b, t.name, async (name) => {
@@ -232,6 +336,7 @@ async function renderPacks() {
   add.title = '탭 추가';
   add.onclick = () => editTabName(add, '', async (name) => {
     await invoke('create_tab', { name });
+    if (selection) endSelection();
     current = name;
   });
   nodes.push(add);
@@ -252,7 +357,7 @@ function editTabName(node, initial, submit) {
     done = true;
     const name = input.value.trim();
     if (ok && name) await run(() => submit(name));
-    await refresh();
+    await run(refresh);
   };
   input.onkeydown = (e) => {
     if (e.key === 'Enter') finish(true);
@@ -260,6 +365,8 @@ function editTabName(node, initial, submit) {
   };
   input.onblur = () => finish(true);
 }
+
+// ---------- grid ----------
 
 async function renderGrid() {
   const grid = $('grid');
@@ -272,7 +379,7 @@ async function renderGrid() {
   const cells = tab.files.map((name) => {
     const cell = el('button', 'cell' + (selection?.has(name) ? ' selected' : ''));
     const img = el('img');
-    thumbUrl(tab.name, name).then((u) => { img.src = u; }, showError);
+    showThumb(img, tab.name, name);
     img.draggable = false;
     cell.append(img);
     const copy = (original) => run(async () => copyImage(await loadImage(tab.name, name), cell, original));
@@ -361,16 +468,12 @@ function hidePeek() {
   $('peek').hidden = true;
 }
 $('grid').addEventListener('scroll', hidePeek);
-addEventListener('blur', hidePeek);
 
 // ---------- multi-select (long press) ----------
 
 const LONG_PRESS_MS = 450;
 let pressTimer;
 let selection = null; // Set of file names in the current tab while selecting
-
-addEventListener('pointerup', () => clearTimeout(pressTimer));
-addEventListener('keydown', (e) => { if (e.key === 'Escape' && selection) endSelection(); });
 
 function toggleSelected(name, cell) {
   if (selection.has(name)) selection.delete(name);
@@ -381,6 +484,7 @@ function toggleSelected(name, cell) {
 
 function endSelection() {
   selection = null;
+  hideMenu(); // e.g. the "이동" targets, which act on the selection
   $('selectbar').hidden = true;
   document.querySelectorAll('.cell.selected').forEach((c) => c.classList.remove('selected'));
 }
@@ -414,20 +518,21 @@ $('sel-delete').onclick = () => run(async () => {
   toast(`${names.length}개 삭제했어요`);
 });
 $('sel-move').onclick = (e) => {
-  e.stopPropagation();
+  e.stopPropagation(); // the global click would close the menu right away
   const r = e.currentTarget.getBoundingClientRect();
-  const targets = tabs.filter((t) => t.name !== current);
-  if (!targets.length) { toast('옮길 다른 탭이 없어요. + 로 탭을 먼저 만드세요', true); return; }
-  showMenu(r.left, r.top - 8 - targets.length * 32, targets.map((t) => [`→ ${t.name || '기본'}`, () => run(async () => {
-    const names = [...selection];
+  const from = current;
+  const names = [...selection];
+  const targets = tabs.filter((t) => t.name !== from);
+  if (!targets.length) { toast('옮길 다른 탭이 없어요. 탭 줄 끝의 + 로 탭을 먼저 만드세요', true); return; }
+  showMenu(r.left, r.top - 8, targets.map((t) => [`→ ${t.name || '기본'}`, () => run(async () => {
     for (const name of names) {
-      await invoke('move_image', { from: current, name, to: t.name });
-      forgetImages((key) => key === current + '/' + name);
+      await invoke('move_image', { from, name, to: t.name });
+      forgetImages((key) => key === from + '/' + name);
     }
     endSelection();
     await refresh();
     toast(`${names.length}개를 '${t.name || '기본'}' 탭으로 옮겼어요`);
-  })]));
+  })]), true);
 };
 
 // ---------- crop ----------
@@ -450,6 +555,12 @@ function openCropper(tab, name, img) {
   Object.assign(crop, { x: (iw - inner) / 2, y: (ih - inner) / 2, w: inner, h: inner });
   if (!$('crop-square').checked) Object.assign(crop, { x: 0, y: 0, w: iw, h: ih });
   layoutCrop();
+}
+
+function closeCropper() {
+  $('cropper').hidden = true;
+  $('crop-img').removeAttribute('src');
+  crop.img = null;
 }
 
 // Room around the frame so handles on its edge are not clipped by the stage.
@@ -535,34 +646,26 @@ $('crop-square').onchange = (e) => {
   drawCropBox();
 };
 
-addEventListener('resize', () => { if (!$('cropper').hidden) layoutCrop(); });
-addEventListener('keydown', (e) => {
-  if (e.key !== 'Escape') return;
-  if (!$('cropper').hidden) $('cropper').hidden = true;
-  if (!$('eraser').hidden) $('eraser').hidden = true;
-});
-$('crop-cancel').onclick = () => { $('cropper').hidden = true; };
+$('crop-cancel').onclick = closeCropper;
 
-async function croppedPng() {
+function croppedPng() {
   const x = Math.round(crop.x), y = Math.round(crop.y);
   const w = Math.max(1, Math.round(crop.w)), h = Math.max(1, Math.round(crop.h));
   const c = canvasOf(w, h);
   // Areas of the box outside the image stay transparent.
   c.getContext('2d').drawImage(crop.img, -x, -y);
-  const blob = await new Promise((res) => c.toBlob(res, 'image/png'));
-  return Array.from(new Uint8Array(await blob.arrayBuffer()));
+  return pngBytes(c);
 }
 
 $('crop-new').onclick = () => run(async () => {
-  await invoke('save_image', { tab: crop.tab, bytes: await croppedPng() });
-  $('cropper').hidden = true;
+  await saveImage(crop.tab, await croppedPng());
+  closeCropper();
   await refresh();
   toast('잘라서 새 이미지로 저장했어요');
 });
 $('crop-overwrite').onclick = () => run(async () => {
-  await invoke('replace_image', { tab: crop.tab, name: crop.name, bytes: await croppedPng() });
-  forgetImages((key) => key === crop.tab + '/' + crop.name);
-  $('cropper').hidden = true;
+  await replaceImage(crop.tab, crop.name, await croppedPng());
+  closeCropper();
   await refresh();
   toast('잘라서 덮어썼어요');
 });
@@ -571,20 +674,27 @@ $('crop-overwrite').onclick = () => run(async () => {
 
 // Clicked areas become transparent (e.g. the inside of a letter "ㅇ", which the
 // automatic removal keeps on white backgrounds to protect eyes and teeth).
-// Previewed on the chat background, like the gallery.
+// Previewed on the chat background (CSS), like the gallery.
 const eraser = { tab: '', name: '', data: null, undo: [] };
+const ERASE_UNDO = 20; // each step holds a full RGBA copy of the image
 
 function openEraser(tab, name, img) {
   const c = $('erase-canvas');
   c.width = img.naturalWidth;
   c.height = img.naturalHeight;
-  c.style.background = settings.bg;
   const ctx = c.getContext('2d');
   ctx.drawImage(img, 0, 0);
   Object.assign(eraser, { tab, name, data: ctx.getImageData(0, 0, c.width, c.height), undo: [] });
   $('erase-undo').disabled = true;
   $('eraser').hidden = false;
   layoutEraser();
+}
+
+function closeEraser() {
+  $('eraser').hidden = true;
+  Object.assign(eraser, { data: null, undo: [] });
+  const c = $('erase-canvas');
+  c.width = c.height = 0; // frees the canvas pixels
 }
 
 function layoutEraser() {
@@ -597,15 +707,16 @@ function layoutEraser() {
   });
 }
 
-addEventListener('resize', () => { if (!$('eraser').hidden) layoutEraser(); });
-
 $('erase-canvas').onclick = (e) => {
   const c = e.currentTarget, r = c.getBoundingClientRect();
-  const x = Math.floor((e.clientX - r.left) * c.width / r.width);
-  const y = Math.floor((e.clientY - r.top) * c.height / r.height);
-  const before = new Uint8ClampedArray(eraser.data.data);
+  const x = clamp(Math.floor((e.clientX - r.left) * c.width / r.width), 0, c.width - 1);
+  const y = clamp(Math.floor((e.clientY - r.top) * c.height / r.height), 0, c.height - 1);
+  const { data } = eraser.data;
+  // Already transparent: nothing to erase, so no undo copy either.
+  if (data[(y * c.width + x) * 4 + 3] === 0) return;
+  const before = new Uint8ClampedArray(data);
   if (!eraseAt(eraser.data, x, y, settings.tol)) return;
-  eraser.undo.push(before);
+  if (eraser.undo.push(before) > ERASE_UNDO) eraser.undo.shift();
   $('erase-undo').disabled = false;
   c.getContext('2d').putImageData(eraser.data, 0, 0);
 };
@@ -618,99 +729,22 @@ $('erase-undo').onclick = () => {
   $('erase-undo').disabled = !eraser.undo.length;
 };
 
-$('erase-cancel').onclick = () => { $('eraser').hidden = true; };
-
-async function erasedPng() {
-  const blob = await new Promise((res) => $('erase-canvas').toBlob(res, 'image/png'));
-  return Array.from(new Uint8Array(await blob.arrayBuffer()));
-}
+$('erase-cancel').onclick = closeEraser;
 
 $('erase-new').onclick = () => run(async () => {
-  await invoke('save_image', { tab: eraser.tab, bytes: await erasedPng() });
-  $('eraser').hidden = true;
+  await saveImage(eraser.tab, await pngBytes($('erase-canvas')));
+  closeEraser();
   await refresh();
   toast('새 이미지로 저장했어요');
 });
 $('erase-overwrite').onclick = () => run(async () => {
-  await invoke('replace_image', { tab: eraser.tab, name: eraser.name, bytes: await erasedPng() });
-  forgetImages((key) => key === eraser.tab + '/' + eraser.name);
-  $('eraser').hidden = true;
+  await replaceImage(eraser.tab, eraser.name, await pngBytes($('erase-canvas')));
+  closeEraser();
   await refresh();
   toast('투명 처리해서 덮어썼어요');
 });
 
-async function run(fn) {
-  try {
-    await fn();
-  } catch (e) {
-    toast(String(e), true);
-  }
-}
-
 // ---------- copy / drag out ----------
-
-// Composites the stored (transparent) image onto the chat background color so
-// KakaoTalk cannot add its own white/black backdrop.
-function composite(img, original = settings.fit === 'original') {
-  const w = img.naturalWidth;
-  const h = img.naturalHeight;
-  let cw, ch, r;
-  if (original) {
-    // "original": the stored image's own size, no canvas or padding; only images
-    // larger than ORIGINAL_MAX are scaled down so the clipboard bitmap stays small.
-    const s = Math.min(1, ORIGINAL_MAX / Math.max(w, h));
-    cw = Math.max(1, Math.round(w * s));
-    ch = Math.max(1, Math.round(h * s));
-    r = { x: 0, y: 0, w: cw, h: ch };
-  } else {
-    cw = ch = settings.size;
-    r = fitBox(w, h, cw, settings.pad, settings.fit === 'cover');
-  }
-  const c = document.createElement('canvas');
-  c.width = cw;
-  c.height = ch;
-  const ctx = c.getContext('2d');
-  ctx.fillStyle = settings.bg;
-  ctx.fillRect(0, 0, cw, ch);
-  if (!original && settings.fit === 'cover') {
-    ctx.beginPath();
-    ctx.rect(r.clip.x, r.clip.y, r.clip.w, r.clip.h);
-    ctx.clip();
-  }
-  const shrunk = r.w < w;
-  ctx.imageSmoothingQuality = 'high';
-  ctx.drawImage(shrunk ? halveTowards(img, w, h, r.w, r.h) : img, r.x, r.y, r.w, r.h);
-  // Downscaling softens edges; an unsharp mask (strength set by the user)
-  // restores them. Flat areas (the chat background) are unchanged.
-  if (shrunk && settings.sharpen > 0) {
-    const id = ctx.getImageData(0, 0, cw, ch);
-    sharpen(id.data, cw, ch, settings.sharpen / 100);
-    ctx.putImageData(id, 0, 0);
-  }
-  return c;
-}
-
-// Longest side of an original-size copy/drag; the stored file keeps its size.
-const ORIGINAL_MAX = 1024;
-
-// One large drawImage downscale drops detail (thin lines alias or smear), so
-// halve repeatedly while the result stays at least the target size; the
-// caller's final draw then scales by less than 2×.
-function halveTowards(img, w, h, tw, th) {
-  let src = img;
-  while (w / 2 >= tw && h / 2 >= th) {
-    w = Math.round(w / 2);
-    h = Math.round(h / 2);
-    const t = document.createElement('canvas');
-    t.width = w;
-    t.height = h;
-    const tc = t.getContext('2d');
-    tc.imageSmoothingQuality = 'high';
-    tc.drawImage(src, 0, 0, w, h);
-    src = t;
-  }
-  return src;
-}
 
 async function copyImage(img, cell, original) {
   const c = composite(img, original);
@@ -730,9 +764,7 @@ let dragFrom = null; // pointer-down position and file of a cell
 let dragged = false; // suppresses the click (copy) that may follow a drag
 let draggingOut = false; // our own outgoing drag must not trigger import
 
-addEventListener('pointerdown', () => { dragged = false; draggingOut = false; }, true);
-addEventListener('pointerup', () => { dragFrom = null; });
-addEventListener('pointermove', (e) => {
+function startDragOut(e) {
   if (!dragFrom || !(e.buttons & 1)) return;
   if (Math.hypot(e.clientX - dragFrom.x, e.clientY - dragFrom.y) < DRAG_THRESHOLD) return;
   const { tab, name } = dragFrom;
@@ -740,66 +772,70 @@ addEventListener('pointermove', (e) => {
   dragFrom = null;
   dragged = true;
   draggingOut = true;
-  run(async () => {
-    const img = await loadImage(tab, name);
-    const blob = await new Promise((res) => composite(img).toBlob(res, 'image/png'));
-    const png = new Uint8Array(await blob.arrayBuffer());
-    await invoke('start_drag', png);
-  });
-});
+  run(async () => invoke('start_drag', await pngBytes(composite(await loadImage(tab, name)))));
+}
 
 // ---------- import ----------
 
-const canvasOf = (w, h) => {
-  const c = document.createElement('canvas');
-  c.width = w;
-  c.height = h;
-  return c;
-};
+// Background chooser shown when removal found a flat background (setting "ask"):
+// both versions previewed on the chat background. Resolves { choice, rest }:
+// choice "removed" | "original" | null (skip), rest = same for the remaining images.
+let chooseResolve = null;
 
-async function processImage(blob) {
-  const keepOriginalSize = settings.fit === 'original';
-  const bmp = await createImageBitmap(blob);
-  let c = canvasOf(bmp.width, bmp.height);
-  let ctx = c.getContext('2d', { willReadFrequently: true });
-  ctx.drawImage(bmp, 0, 0);
-  bmp.close();
-
-  if (settings.removeBg) {
-    const data = ctx.getImageData(0, 0, c.width, c.height);
-    if (removeBackground(data, settings.tol)) {
-      ctx.putImageData(data, 0, 0);
-      if (!keepOriginalSize) {
-        const b = alphaBBox(data);
-        const t = canvasOf(b.w, b.h);
-        t.getContext('2d').drawImage(c, b.x, b.y, b.w, b.h, 0, 0, b.w, b.h);
-        c = t;
-      }
-    }
-  }
-
-  const scale = keepOriginalSize ? 1 : Math.min(1, STORE_MAX / Math.max(c.width, c.height));
-  if (scale < 1) {
-    const w = Math.max(1, Math.round(c.width * scale));
-    const h = Math.max(1, Math.round(c.height * scale));
-    const t = canvasOf(w, h);
-    ctx = t.getContext('2d');
-    ctx.imageSmoothingQuality = 'high';
-    ctx.drawImage(halveTowards(c, c.width, c.height, w, h), 0, 0, w, h);
-    c = t;
-  }
-  const png = await new Promise((res) => c.toBlob(res, 'image/png'));
-  return new Uint8Array(await png.arrayBuffer());
+function chooseBackground(original, removed, remaining) {
+  $('choose-removed-img').replaceChildren(removed);
+  $('choose-original-img').replaceChildren(original);
+  $('choose-rest').checked = false;
+  $('choose-rest-count').textContent = remaining;
+  $('choose-rest-row').hidden = remaining === 0;
+  $('chooser').hidden = false;
+  $('choose-removed').focus();
+  return new Promise((res) => { chooseResolve = res; });
 }
 
-async function importBlobs(blobs) {
+function closeChooser(choice) {
+  $('chooser').hidden = true;
+  $('choose-removed-img').replaceChildren();
+  $('choose-original-img').replaceChildren();
+  chooseResolve({ choice, rest: $('choose-rest').checked });
+  chooseResolve = null;
+}
+
+$('choose-removed').onclick = () => closeChooser('removed');
+$('choose-original').onclick = () => closeChooser('original');
+$('choose-cancel').onclick = () => closeChooser(null);
+
+// Imports run one batch at a time so a paste during the chooser waits its turn.
+// The tab is the one shown when the images were pasted or dropped.
+let importQueue = Promise.resolve();
+function importBlobs(blobs) {
   const images = blobs.filter((b) => b && b.type.startsWith('image/'));
   if (!images.length) return;
+  const tab = current;
+  importQueue = importQueue.then(() => importImages(images, tab)).catch(showError);
+}
+
+async function importImages(images, tab) {
   let ok = 0;
-  for (const blob of images) {
+  let remembered; // undefined: ask; otherwise the choice for the remaining images
+  for (const [i, blob] of images.entries()) {
     try {
-      const bytes = await processImage(blob);
-      await invoke('save_image', { tab: current, bytes: Array.from(bytes) });
+      const remove = settings.removeBg !== 'never' && remembered !== 'original';
+      const { original, removed } = await prepareImage(blob, remove);
+      let c = original;
+      if (removed) {
+        let choice = settings.removeBg === 'always' ? 'removed' : remembered;
+        if (choice === undefined) {
+          const r = await chooseBackground(original, removed, images.length - 1 - i);
+          choice = r.choice;
+          // "Skip, and the rest too" drops the whole remaining batch.
+          if (r.rest && !choice) break;
+          if (r.rest) remembered = choice;
+        }
+        if (!choice) continue;
+        if (choice === 'removed') c = removed;
+      }
+      await saveImage(tab, await storedPng(c));
       ok++;
     } catch (e) {
       toast(`${blob.name || '이미지'}: ${e}`, true);
@@ -809,8 +845,76 @@ async function importBlobs(blobs) {
   if (ok) toast(`${ok}개 추가했어요`);
 }
 
-$('btn-add').onclick = () => $('file').click();
-$('file').onchange = (e) => { importBlobs([...e.target.files]); e.target.value = ''; };
+// Opens the current tab's folder; PNGs put there show up via the folder watch.
+$('btn-add').onclick = () => run(() => invoke('reveal_gallery', { tab: current }));
+
+// ---------- dock beside the KakaoTalk chat room ----------
+
+async function setDock(on) {
+  await invoke('set_dock', { on, left: settings.dockSide === 'left' });
+  settings.dock = on;
+  showDock();
+}
+function showDock() {
+  $('btn-dock').classList.toggle('on', settings.dock);
+  $('btn-dock').title = settings.dock ? '카톡 채팅방에서 떼기' : '카톡 채팅방 옆에 붙이기';
+}
+$('btn-dock').onclick = () => run(async () => {
+  await setDock(!settings.dock);
+  saveSettings();
+});
+
+$('btn-settings').onclick = () => run(() => invoke('open_settings'));
+
+// The settings window saves; the gallery applies what needs the backend.
+onSettingsChanged((prev) => {
+  if (settings.dock !== prev.dock || settings.dockSide !== prev.dockSide) run(() => setDock(settings.dock));
+  if (settings.autostart !== prev.autostart) run(() => invoke('set_autostart', { on: settings.autostart }));
+  if (settings.dir !== prev.dir) {
+    forgetImages();
+    if (selection) endSelection();
+    current = '';
+    run(refresh);
+  }
+});
+
+// ---------- window-wide input ----------
+
+// One key handler so overlays close in order: chooser, then crop/erase, then
+// the menu, then multi-select. Capture phase: it runs before any focused control.
+addEventListener('keydown', (e) => {
+  if (!$('chooser').hidden) {
+    if (e.key === 'Escape') {
+      closeChooser(null);
+    } else if (e.key === 'Enter') {
+      // Enter on the other buttons keeps its native meaning (원본 그대로 / 건너뛰기).
+      const f = document.activeElement;
+      if (f?.closest('#chooser button') && f.id !== 'choose-removed') return;
+      closeChooser('removed');
+    } else {
+      return;
+    }
+    e.preventDefault();
+    e.stopPropagation();
+    return;
+  }
+  if (e.key !== 'Escape') return;
+  if (!$('cropper').hidden) closeCropper();
+  else if (!$('eraser').hidden) closeEraser();
+  else if (!$('menu').hidden) hideMenu();
+  else if (selection) endSelection();
+}, true);
+
+// Clicks inside the menu (its scrollbar) keep it open; its items close it themselves.
+addEventListener('click', (e) => { if (!e.target.closest('#menu')) hideMenu(); });
+addEventListener('blur', () => { hideMenu(); hidePeek(); });
+addEventListener('resize', () => {
+  if (!$('cropper').hidden) layoutCrop();
+  if (!$('eraser').hidden) layoutEraser();
+});
+addEventListener('pointerdown', () => { dragged = false; draggingOut = false; }, true);
+addEventListener('pointerup', () => { clearTimeout(pressTimer); dragFrom = null; });
+addEventListener('pointermove', startDragOut);
 
 document.addEventListener('paste', (e) => {
   if (e.target.closest('input')) return;
@@ -830,257 +934,18 @@ addEventListener('drop', (e) => {
   draggingOut = false;
 });
 
-// ---------- dock beside the KakaoTalk chat room ----------
-
-async function setDock(on) {
-  await invoke('set_dock', { on, left: settings.dockSide === 'left' });
-  settings.dock = on;
-  showDock();
-}
-function showDock() {
-  $('btn-dock').classList.toggle('on', settings.dock);
-  $('btn-dock').title = settings.dock ? '카톡 채팅방에서 떼기' : '카톡 채팅방 옆에 붙이기';
-}
-$('btn-dock').onclick = () => run(async () => {
-  await setDock(!settings.dock);
-  saveSettings();
-});
-
-// ---------- settings ----------
-
-// Shows a color without saving it (eyedropper live preview).
-function showBg(hex) {
-  document.documentElement.style.setProperty('--chat-bg', hex);
-  $('set-bg').value = hex;
-  $('set-bg-hex').value = hex.toUpperCase();
-}
-
-function applyBg(hex) {
-  if (!/^#[0-9a-f]{6}$/i.test(hex)) return;
-  settings.bg = hex.toLowerCase();
-  saveSettings();
-  showBg(settings.bg);
-  markPreset();
-}
-
-function bindNumber(id, key, min, max) {
-  const input = $(id);
-  input.value = settings[key];
-  input.onchange = () => {
-    const v = Math.round(Number(input.value));
-    if (Number.isFinite(v)) settings[key] = Math.min(max, Math.max(min, v));
-    input.value = settings[key];
-    saveSettings();
-    document.documentElement.style.setProperty('--pad', settings.pad + '%');
-  };
-}
-
-$('set-bg').oninput = (e) => applyBg(e.target.value);
-$('set-bg-hex').onchange = (e) => {
-  const v = e.target.value.trim();
-  applyBg(v.startsWith('#') ? v : '#' + v);
-  e.target.value = settings.bg.toUpperCase();
-};
-
-// KakaoTalk's built-in chat background colors (채팅방 설정 → 배경화면 → 색상).
-const KAKAO_BG_PRESETS = [
-  '#bacee0', '#677bac', '#9dcdb8', '#51a5a0', '#9bb157',
-  '#f8cd59', '#f99460', '#f68181', '#f7a2bd', '#5b4d49',
-  '#d3d5d0', '#525252', '#404372', '#10374a', '#818b9c',
-];
-$('bg-presets').replaceChildren(...KAKAO_BG_PRESETS.map((hex) => {
-  const b = el('button', 'preset');
-  b.type = 'button';
-  b.title = hex.toUpperCase();
-  b.style.background = hex;
-  b.dataset.hex = hex;
-  b.onclick = () => applyBg(hex);
-  return b;
-}));
-function markPreset() {
-  document.querySelectorAll('.preset').forEach((b) => b.classList.toggle('on', b.dataset.hex === settings.bg));
-}
-let picking = false;
-$('btn-eyedropper').onclick = () => {
-  if (picking) return;
-  picking = true;
-  const onMove = new window.__TAURI__.core.Channel();
-  onMove.onmessage = showBg;
-  toast('색을 찍을 곳(카톡 채팅방 배경)을 클릭하세요 · Esc 취소', false, 60000);
-  run(async () => {
-    try {
-      const hex = await invoke('pick_screen_color', { onMove });
-      if (hex) {
-        applyBg(hex);
-        toast(`배경색을 ${hex.toUpperCase()}로 바꿨어요`);
-      } else {
-        showBg(settings.bg);
-        toast('스포이드를 취소했어요');
-      }
-    } finally {
-      picking = false;
-    }
-  });
-};
-bindNumber('set-size', 'size', 32, 1024);
-bindNumber('set-pad', 'pad', 0, 40);
-bindNumber('set-tol', 'tol', 0, 128);
-$('set-remove').checked = settings.removeBg;
-$('set-remove').onchange = (e) => { settings.removeBg = e.target.checked; saveSettings(); };
-$('set-fit').value = settings.fit;
-$('set-fit').onchange = (e) => { settings.fit = e.target.value; saveSettings(); applyFit(); };
-// Unsharp-mask amount (%) for shrunk copies; the label follows while dragging.
-const showSharpen = () => { $('sharpen-value').textContent = settings.sharpen + '%'; };
-$('set-sharpen').value = settings.sharpen;
-showSharpen();
-$('set-sharpen').oninput = (e) => { settings.sharpen = Number(e.target.value); showSharpen(); };
-$('set-sharpen').onchange = saveSettings;
-// Gallery preview mirrors what gets copied; "original" previews like contain.
-// Size and padding do not apply to "original".
-function applyFit() {
-  const original = settings.fit === 'original';
-  document.documentElement.style.setProperty('--fit', original ? 'contain' : settings.fit);
-  $('set-size').disabled = $('set-pad').disabled = original;
-}
-applyFit();
-
-// ---------- theme ----------
-
-const systemDark = matchMedia('(prefers-color-scheme: dark)');
-function applyTheme() {
-  const dark = settings.theme === 'dark' || (settings.theme === 'system' && systemDark.matches);
-  document.documentElement.dataset.theme = dark ? 'dark' : 'light';
-  // Native title bar follows too (null = follow the OS).
-  appWindow.setTheme(settings.theme === 'system' ? null : settings.theme).catch(() => {});
-}
-systemDark.addEventListener('change', applyTheme);
-$('set-theme').value = settings.theme;
-$('set-theme').onchange = (e) => { settings.theme = e.target.value; saveSettings(); applyTheme(); };
-applyTheme();
-$('set-dock-side').onchange = (e) => { settings.dockSide = e.target.value; saveSettings(); };
-$('set-autostart').onchange = (e) => { settings.autostart = e.target.checked; saveSettings(); };
-$('set-update-check').onchange = (e) => { settings.updateCheck = e.target.checked; saveSettings(); };
-
-// ---------- update check ----------
-
-// Network calls: asks GitHub for the latest release (manual button, or at start when enabled), and downloads the new version when the user confirms.
-const LATEST_RELEASE_API = 'https://api.github.com/repos/R00neyj/broke_emoji/releases/latest';
-const versionParts = (v) => String(v).replace(/^v/i, '').split('.').map((n) => parseInt(n, 10) || 0);
-function isNewer(a, b) {
-  const [x, y] = [versionParts(a), versionParts(b)];
-  for (let i = 0; i < Math.max(x.length, y.length); i++) {
-    if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0);
-  }
-  return false;
-}
-// Returns the newer release tag, or '' when up to date.
-async function checkUpdate() {
-  const res = await fetch(LATEST_RELEASE_API, { headers: { Accept: 'application/vnd.github+json' } });
-  if (!res.ok) throw new Error(`업데이트 정보를 가져오지 못했어요 (${res.status})`);
-  const tag = (await res.json()).tag_name;
-  return isNewer(tag, await window.__TAURI__.app.getVersion()) ? tag : '';
-}
-let latestTag = '';
-$('btn-update').onclick = () => run(async () => {
-  const btn = $('btn-update');
-  if (latestTag) {
-    // Confirmed: download, install and restart. On success the app exits and the new version starts.
-    btn.disabled = true;
-    $('update-status').textContent = '설치 중… 곧 다시 시작돼요';
-    try {
-      await invoke('install_update', { tag: latestTag });
-    } catch (e) {
-      btn.disabled = false;
-      $('update-status').textContent = '';
-      throw e;
-    }
-    return;
-  }
-  btn.disabled = true;
-  $('update-status').textContent = '확인 중…';
-  try {
-    latestTag = await checkUpdate();
-  } catch (e) {
-    $('update-status').textContent = '';
-    throw e;
-  } finally {
-    btn.disabled = false;
-  }
-  $('update-status').textContent = latestTag ? `새 버전 ${latestTag}` : '최신 버전이에요';
-  if (latestTag) btn.textContent = '지금 업데이트';
-});
-
-$('btn-dir-apply').onclick = () => run(async () => {
-  const dir = await invoke('open_gallery', { dir: $('set-dir').value });
-  settings.dir = dir;
-  saveSettings();
-  $('set-dir').value = dir;
-  // The gallery window reloads on the settings-changed event.
-  toast('갤러리 폴더를 바꿨어요');
-});
-$('btn-dir-open').onclick = () => run(() => invoke('reveal_gallery'));
-
-// ---------- settings window ----------
-
-// The same page runs in a separate "settings" window (window.__MODE__ set by the
-// backend). Both windows share settings.json and sync through this event.
-const SETTINGS_MODE = window.__MODE__ === 'settings';
-const { listen } = window.__TAURI__.event;
-
-function syncFromSettings() {
-  showBg(settings.bg);
-  markPreset();
-  document.documentElement.style.setProperty('--pad', settings.pad + '%');
-  for (const k of ['size', 'pad', 'tol']) $('set-' + k).value = settings[k];
-  $('set-remove').checked = settings.removeBg;
-  $('set-fit').value = settings.fit;
-  $('set-sharpen').value = settings.sharpen;
-  showSharpen();
-  $('set-theme').value = settings.theme;
-  $('set-dock-side').value = settings.dockSide;
-  $('set-autostart').checked = settings.autostart;
-  $('set-update-check').checked = settings.updateCheck;
-  applyFit();
-  applyTheme();
-}
-
-listen('settings-changed', ({ payload }) => {
-  const dirChanged = payload.dir !== settings.dir;
-  const dockChanged = payload.dock !== settings.dock || payload.dockSide !== settings.dockSide;
-  const autostartChanged = payload.autostart !== settings.autostart;
-  Object.assign(settings, payload);
-  syncFromSettings();
-  if (SETTINGS_MODE) return;
-  if (dockChanged) run(() => setDock(settings.dock));
-  if (autostartChanged) run(() => invoke('set_autostart', { on: settings.autostart }));
-  if (dirChanged) {
-    forgetImages();
-    current = '';
-    run(refresh);
-  }
-});
-
-$('btn-settings').onclick = () => run(() => invoke('open_settings'));
-
 // ---------- start ----------
 
 (async () => {
-  syncFromSettings();
-  if (SETTINGS_MODE) {
-    document.body.classList.add('settings-mode');
-    $('settings').hidden = false;
-    $('set-dir').value = settings.dir || 'gallery';
-    return;
-  }
+  applyLook();
+  showDock();
   await run(async () => {
-    let dir;
     try {
-      dir = await invoke('open_gallery', { dir: settings.dir || null });
+      await invoke('open_gallery', { dir: settings.dir || null });
     } catch (e) {
       toast(`갤러리 폴더를 열 수 없어 기본 폴더를 써요: ${e}`, true);
-      dir = await invoke('open_gallery', { dir: null });
+      await invoke('open_gallery', { dir: null });
     }
-    $('set-dir').value = dir;
     // Always: it also shows a window that was started hidden by autostart.
     await setDock(settings.dock);
     // Rewrites the Run entry so a moved exe keeps starting.

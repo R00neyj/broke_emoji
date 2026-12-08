@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>거지티콘 설정</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main class="settings">
+    <h2>설정</h2>
+    <label class="row">
+      <span>테마</span>
+      <select id="set-theme">
+        <option value="system">시스템 설정 따르기</option>
+        <option value="light">라이트</option>
+        <option value="dark">다크</option>
+      </select>
+    </label>
+    <label class="row">
+      <span>카톡 채팅방에 붙는 위치</span>
+      <select id="set-dock-side">
+        <option value="right">오른쪽</option>
+        <option value="left">왼쪽</option>
+      </select>
+    </label>
+    <label class="row"><span>윈도우 시작 시 자동 실행</span><input id="set-autostart" type="checkbox"></label>
+    <label class="row"><span>시작할 때 업데이트 확인</span><input id="set-update-check" type="checkbox"></label>
+    <div class="row"><span id="update-status" class="hint"></span><button id="btn-update" type="button">업데이트 확인</button></div>
+    <label class="row">
+      <span>카톡 배경색</span>
+      <span class="field">
+        <input id="set-bg" type="color">
+        <input id="set-bg-hex" type="text" maxlength="7" spellcheck="false">
+        <button id="btn-eyedropper" type="button" title="화면에서 색 찍기">스포이드</button>
+      </span>
+    </label>
+    <div id="bg-presets" class="presets" aria-label="카톡 배경색 프리셋"></div>
+    <p class="hint">카톡 채팅방 배경색과 같게 맞추면 이모티콘처럼 보여요. 사진 배경이면 스포이드로 찍으세요.</p>
+    <label class="row"><span>출력 크기(px)</span><input id="set-size" type="number" min="32" max="1024" step="1"></label>
+    <label class="row"><span>여백(%)</span><input id="set-pad" type="number" min="0" max="40" step="1"></label>
+    <label class="row">
+      <span>이미지 맞춤</span>
+      <select id="set-fit">
+        <option value="contain">전체 보이기 (여백 채움)</option>
+        <option value="cover">정사각형으로 자르기</option>
+        <option value="original">원본 크기 그대로</option>
+      </select>
+    </label>
+    <label class="row">
+      <span>샤픈 강도</span>
+      <span class="field"><input id="set-sharpen" type="range" min="0" max="100" step="5"><output id="sharpen-value"></output></span>
+    </label>
+    <p class="hint">줄여서 복사할 때만 적용돼요. 0%면 끔.</p>
+    <label class="row">
+      <span>추가할 때 배경 제거</span>
+      <select id="set-remove">
+        <option value="ask">매번 물어보기</option>
+        <option value="always">항상 제거</option>
+        <option value="never">안 함</option>
+      </select>
+    </label>
+    <label class="row"><span>배경 제거 허용 오차</span><input id="set-tol" type="number" min="0" max="128" step="1"></label>
+    <label class="row col">
+      <span>갤러리 폴더</span>
+      <span class="field">
+        <input id="set-dir" type="text" spellcheck="false">
+        <button id="btn-dir-apply" type="button">적용</button>
+        <button id="btn-dir-open" type="button">열기</button>
+      </span>
+    </label>
+  </main>
+
+  <div id="toast" class="toast" hidden></div>
+
+  <script src="common.js"></script>
+  <script src="settings.js"></script>
+</body>
+</html>

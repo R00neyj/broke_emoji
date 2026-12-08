@@ -34,7 +34,7 @@ use windows_sys::{
                 GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, PeekMessageW,
                 KillTimer, PostThreadMessageW, SetTimer, SetWindowPos, WM_TIMER, CHILDID_SELF, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND,
                 EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, ShowWindow, SW_SHOWMINNOACTIVE,
-                SW_HIDE, SW_SHOWNOACTIVATE,
+                SW_HIDE, SW_SHOWNA, SW_SHOWNOACTIVATE,
                 GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV, HWND_TOP, MSG, OBJID_WINDOW, PM_NOREMOVE, SWP_NOACTIVATE,
                 SWP_NOSIZE, SWP_NOZORDER, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
                 WS_MINIMIZEBOX,
@@ -47,7 +47,6 @@ static ON: AtomicBool = AtomicBool::new(false);
 static LEFT: AtomicBool = AtomicBool::new(false);
 static MAIN: AtomicIsize = AtomicIsize::new(0);
 static THREAD: AtomicU32 = AtomicU32::new(0);
-static AUTO_HIDDEN_INIT: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     /// Chat room being followed (hook thread only).
@@ -68,8 +67,7 @@ thread_local! {
 /// created hidden (autostart) and appears once a chat room opens.
 pub fn start(main: HWND, hidden: bool) {
     MAIN.store(main as isize, Ordering::Relaxed);
-    AUTO_HIDDEN_INIT.store(hidden, Ordering::Relaxed);
-    std::thread::spawn(|| {
+    std::thread::spawn(move || {
         // SAFETY: plain Win32 calls on this thread; `msg` is a valid out pointer.
         unsafe {
             let mut msg: MSG = std::mem::zeroed();
@@ -84,7 +82,7 @@ pub fn start(main: HWND, hidden: bool) {
                 0,
                 WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
             );
-            AUTO_HIDDEN.set(AUTO_HIDDEN_INIT.load(Ordering::Relaxed));
+            AUTO_HIDDEN.set(hidden);
             THREAD.store(GetCurrentThreadId(), Ordering::Release);
             // WinEvent callbacks are delivered while this thread waits here.
             while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
@@ -111,14 +109,10 @@ pub fn set(on: bool, left: bool) {
 
 /// Hook thread: on enable, docks to the topmost open chat room; on disable, stops following.
 unsafe fn apply() {
-    let on = ON.load(Ordering::Relaxed);
-    // Without docking there is no tray to bring a hidden gallery back.
-    if !on && AUTO_HIDDEN.replace(false) {
-        ShowWindow(MAIN.load(Ordering::Relaxed) as HWND, SW_SHOWNOACTIVATE);
-    }
-    if !on {
+    if !ON.load(Ordering::Relaxed) {
+        // Without docking no chat room event would bring the gallery back.
+        bring_back();
         TARGET.set(0);
-        AUTO_MINIMIZED.set(false);
         unhook_kakao();
         return;
     }
@@ -126,9 +120,22 @@ unsafe fn apply() {
     let mut found: HWND = std::ptr::null_mut();
     EnumWindows(Some(find_chat), &mut found as *mut HWND as LPARAM);
     if !found.is_null() {
-        follow(found, true);
+        follow(found);
     } else if AUTO_HIDDEN.get() {
         arm();
+    }
+}
+
+/// Shows a gallery that `closed` hid and restores one minimized along with a chat room,
+/// without activating it; a gallery the user minimized stays minimized.
+unsafe fn bring_back() {
+    let main = MAIN.load(Ordering::Relaxed) as HWND;
+    if AUTO_HIDDEN.replace(false) {
+        // Shows it in its previous state (SW_SHOWNOACTIVATE would also restore a minimized one).
+        ShowWindow(main, SW_SHOWNA);
+    }
+    if AUTO_MINIMIZED.replace(false) && IsIconic(main) != 0 {
+        ShowWindow(main, SW_SHOWNOACTIVATE);
     }
 }
 
@@ -154,7 +161,7 @@ unsafe extern "system" fn on_event(
     }
     if event == EVENT_SYSTEM_FOREGROUND {
         if is_chat(hwnd) {
-            follow(hwnd, true);
+            follow(hwnd);
         } else if !hwnd.is_null() && GetAncestor(hwnd, GA_ROOT) == hwnd && is_kakao(hwnd) {
             RETRY.set(10);
             arm();
@@ -173,7 +180,7 @@ unsafe extern "system" fn on_event(
                 AUTO_MINIMIZED.set(true);
             }
         }
-        EVENT_SYSTEM_MINIMIZEEND => follow(hwnd, true),
+        EVENT_SYSTEM_MINIMIZEEND => follow(hwnd),
         EVENT_OBJECT_DESTROY | EVENT_OBJECT_HIDE => closed(),
         _ => {}
     }
@@ -200,7 +207,7 @@ unsafe fn rescan() {
     let mut found: HWND = std::ptr::null_mut();
     EnumWindows(Some(find_chat), &mut found as *mut HWND as LPARAM);
     if !found.is_null() {
-        follow(found, true);
+        follow(found);
         return disarm();
     }
     // A hidden gallery keeps waiting; otherwise give up after a few scans.
@@ -219,7 +226,7 @@ unsafe fn unhook_kakao() {
     }
 }
 
-unsafe fn follow(chat: HWND, raise: bool) {
+unsafe fn follow(chat: HWND) {
     TARGET.set(chat as isize);
     let mut pid = 0;
     GetWindowThreadProcessId(chat, &mut pid);
@@ -236,29 +243,21 @@ unsafe fn follow(chat: HWND, raise: bool) {
         ];
         KAKAO_HOOKS.set((hooks, pid));
     }
-    // Any chat room coming back brings back a gallery minimized along with a chat room;
-    // a gallery the user minimized stays minimized.
-    let main = MAIN.load(Ordering::Relaxed) as HWND;
-    if AUTO_HIDDEN.replace(false) {
-        ShowWindow(main, SW_SHOWNOACTIVATE);
-    }
-    if AUTO_MINIMIZED.replace(false) && IsIconic(main) != 0 {
-        ShowWindow(main, SW_SHOWNOACTIVATE);
-    }
-    place(chat, raise);
+    bring_back();
+    place(chat, true);
 }
 
 /// The followed chat room was closed: switch to another open chat room, else hide
-/// the gallery (the tray keeps the app alive; it comes back with the next chat room).
+/// the gallery (the tray keeps the app alive; it comes back with the next chat room,
+/// in the state it had: `AUTO_MINIMIZED` stays set for a gallery minimized with the chat room).
 unsafe fn closed() {
     let mut found: HWND = std::ptr::null_mut();
     EnumWindows(Some(find_chat), &mut found as *mut HWND as LPARAM);
     if !found.is_null() {
-        follow(found, true);
+        follow(found);
         return;
     }
     TARGET.set(0);
-    AUTO_MINIMIZED.set(false);
     ShowWindow(MAIN.load(Ordering::Relaxed) as HWND, SW_HIDE);
     AUTO_HIDDEN.set(true);
     arm();
