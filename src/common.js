@@ -7,10 +7,10 @@ const { invoke } = window.__TAURI__.core;
 const { emit, listen } = window.__TAURI__.event;
 const appWindow = window.__TAURI__.window.getCurrentWindow();
 
-const DEFAULTS = { bg: '#bacee0', size: 120, pad: 0, fit: 'contain', sharpen: 35, removeBg: 'ask', tol: 24, dock: false, dockSide: 'right', autostart: false, updateCheck: false, dir: '', theme: 'system' };
+const DEFAULTS = { bg: '#bacee0', size: 120, pad: 0, fit: 'contain', sharpen: 35, removeBg: 'ask', tol: 24, dock: false, dockSide: 'right', autostart: false, updateCheck: false, dir: '', theme: 'system', packRows: 2 };
 const ENUMS = { fit: ['contain', 'cover', 'original'], theme: ['system', 'light', 'dark'], dockSide: ['right', 'left'], removeBg: ['ask', 'always', 'never'] };
 // Inclusive ranges; the settings inputs clamp to the same bounds.
-const RANGES = { size: [32, 1024], pad: [0, 40], sharpen: [0, 100], tol: [0, 128] };
+const RANGES = { size: [32, 1024], pad: [0, 40], sharpen: [0, 100], tol: [0, 128], packRows: [1, 3] };
 const HEX = /^#[0-9a-f]{6}$/i;
 
 // Keeps only known keys with valid values; anything else falls back to the default,
@@ -101,6 +101,7 @@ function applyLook() {
   root.style.setProperty('--chat-bg', settings.bg);
   root.style.setProperty('--pad', settings.pad + '%');
   root.style.setProperty('--fit', settings.fit === 'original' ? 'contain' : settings.fit);
+  root.style.setProperty('--pack-rows', settings.packRows); // gallery tab bar height
   // Native title bar follows too (null = follow the OS).
   appWindow.setTheme(settings.theme === 'system' ? null : settings.theme).catch(() => {});
 }

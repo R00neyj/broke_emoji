@@ -278,6 +278,7 @@ async function refresh() {
     for (const name of selection) if (!files.has(name)) selection.delete(name);
     renderSelectBar();
   }
+  renderSubtabs();
   await Promise.all([renderPacks(), renderGrid()]);
 }
 
@@ -303,13 +304,100 @@ function watchGallery() {
   }, WATCH_MS);
 }
 
+// ---------- recent / favorites ----------
+
+// Like KakaoTalk's first pack: 최근 사용 (copied or dragged out, newest first) and
+// 즐겨찾기 (right-click → 즐겨찾기 추가). Entries are "tab/name" keys (neither part
+// can contain "/") relative to the gallery folder, saved in <data>/lists.json.
+// Missing files are hidden rather than dropped, so switching the gallery folder
+// back brings them back; files the app itself moves, renames or deletes are rekeyed.
+const RECENT_MAX = 40;
+const lists = { recent: [], favorites: [] };
+let listsOpen = false; // the 최근/즐겨찾기 pack is shown instead of a tab
+let listTab = 'recent'; // 'recent' | 'favorites'
+
+const keyOf = (tab, name) => tab + '/' + name;
+const splitKey = (key) => ({ tab: key.slice(0, key.indexOf('/')), name: key.slice(key.indexOf('/') + 1) });
+
+async function loadLists() {
+  try {
+    const v = JSON.parse((await invoke('load_lists')) || '{}');
+    for (const k of Object.keys(lists)) {
+      if (Array.isArray(v[k])) lists[k] = v[k].filter((x) => typeof x === 'string' && x.includes('/'));
+    }
+  } catch {
+    // Unreadable file: start with empty lists; the next save rewrites it.
+  }
+}
+
+const saveLists = () => invoke('save_lists', { json: JSON.stringify(lists) }).catch(showError);
+
+function markUsed(tab, name) {
+  const key = keyOf(tab, name);
+  lists.recent = [key, ...lists.recent.filter((k) => k !== key)].slice(0, RECENT_MAX);
+  saveLists();
+}
+
+const isFavorite = (tab, name) => lists.favorites.includes(keyOf(tab, name));
+
+function toggleFavorite(tab, name) {
+  const key = keyOf(tab, name);
+  const on = !lists.favorites.includes(key);
+  lists.favorites = on ? [key, ...lists.favorites] : lists.favorites.filter((k) => k !== key);
+  saveLists();
+  toast(on ? '즐겨찾기에 추가했어요' : '즐겨찾기에서 뺐어요');
+  if (listsOpen) renderGrid();
+}
+
+function forgetRecent(tab, name) {
+  const key = keyOf(tab, name);
+  lists.recent = lists.recent.filter((k) => k !== key);
+  saveLists();
+  renderGrid();
+}
+
+// `map(key)` returns the new key, or null to drop the entry.
+function rekeyLists(map) {
+  let changed = false;
+  for (const k of Object.keys(lists)) {
+    const next = [...new Set(lists[k].map(map).filter(Boolean))];
+    if (next.length !== lists[k].length || next.some((x, i) => x !== lists[k][i])) {
+      lists[k] = next;
+      changed = true;
+    }
+  }
+  if (changed) saveLists();
+}
+
+function renderSubtabs() {
+  $('subtabs').hidden = !listsOpen;
+  for (const b of $('subtabs').children) b.classList.toggle('on', b.dataset.list === listTab);
+}
+
+for (const b of $('subtabs').children) {
+  b.onclick = () => { listTab = b.dataset.list; renderSubtabs(); renderGrid(); };
+}
+
 // ---------- tabs ----------
+
+let shownPack; // pack last scrolled into view, so a poll refresh keeps the user's scroll
 
 async function renderPacks() {
   const nav = $('packs');
-  const nodes = [];
+  const top = nav.scrollTop;
+  const lb = el('button', 'pack pack-lists' + (listsOpen ? ' on' : ''));
+  lb.title = '최근 사용 · 즐겨찾기';
+  lb.append($('tpl-lists-icon').content.cloneNode(true));
+  lb.onclick = () => {
+    if (selection) endSelection();
+    listsOpen = true;
+    renderSubtabs();
+    renderPacks();
+    renderGrid();
+  };
+  const nodes = [lb];
   for (const t of tabs) {
-    const b = el('button', 'pack' + (t.name === current ? ' on' : ''));
+    const b = el('button', 'pack' + (!listsOpen && t.name === current ? ' on' : ''));
     b.title = t.name || '기본';
     if (t.files.length) {
       const img = el('img');
@@ -318,13 +406,14 @@ async function renderPacks() {
     } else {
       b.append(el('span', 'pack-text', (t.name || '기본').slice(0, 2)));
     }
-    b.onclick = () => { if (selection) endSelection(); current = t.name; run(refresh); };
+    b.onclick = () => { if (selection) endSelection(); listsOpen = false; current = t.name; run(refresh); };
     if (t.name) {
       b.oncontextmenu = (e) => showMenu(e.clientX, e.clientY, [
         ['이름 변경', () => editTabName(b, t.name, async (name) => {
           if (name === t.name) return;
           await invoke('rename_tab', { from: t.name, to: name });
           forgetImages((key) => key.startsWith(t.name + '/'));
+          rekeyLists((key) => (key.startsWith(t.name + '/') ? name + key.slice(t.name.length) : key));
           if (current === t.name) current = name;
         })],
         ['탭 삭제 (빈 탭만)', () => run(async () => { await invoke('delete_tab', { name: t.name }); await refresh(); })],
@@ -337,11 +426,51 @@ async function renderPacks() {
   add.onclick = () => editTabName(add, '', async (name) => {
     await invoke('create_tab', { name });
     if (selection) endSelection();
+    listsOpen = false;
     current = name;
   });
   nodes.push(add);
   nav.replaceChildren(...nodes);
+  nav.scrollTop = top;
+  const shown = listsOpen ? null : current;
+  if (shown !== shownPack) {
+    shownPack = shown;
+    nav.querySelector('.pack.on')?.scrollIntoView({ block: 'nearest' });
+  }
 }
+
+// The tab bar shows 1–3 rows (settings.packRows) and scrolls beyond, like
+// KakaoTalk; the handle under it resizes live and snaps to whole rows on release.
+const PACK_ROW = 40; // 34px pack + 6px gap
+const packsHeight = (rows) => rows * PACK_ROW + 10; // + 16px padding − the last gap
+
+$('packs-handle').onpointerdown = (e) => {
+  if (e.button !== 0) return;
+  e.preventDefault();
+  const handle = e.currentTarget;
+  const nav = $('packs');
+  const startY = e.clientY;
+  // From the set rows height (not the shown one, which is lower when the packs fit
+  // in fewer rows), so a click without a drag keeps the setting.
+  const start = packsHeight(settings.packRows);
+  let h = start;
+  handle.setPointerCapture(e.pointerId);
+  nav.classList.add('resizing');
+  handle.onpointermove = (m) => {
+    h = clamp(start + m.clientY - startY, packsHeight(1), packsHeight(3));
+    nav.style.maxHeight = h + 'px';
+  };
+  handle.onpointerup = handle.onpointercancel = () => {
+    handle.onpointermove = handle.onpointerup = handle.onpointercancel = null;
+    nav.classList.remove('resizing');
+    nav.style.maxHeight = ''; // back to the CSS rows height, which animates the snap
+    const rows = clamp(Math.round((h - 10) / PACK_ROW), 1, 3);
+    if (rows === settings.packRows) return;
+    settings.packRows = rows;
+    applyLook();
+    saveSettings();
+  };
+};
 
 // Swaps `node` for an inline name input; Enter/blur submits, Escape cancels.
 function editTabName(node, initial, submit) {
@@ -368,22 +497,41 @@ function editTabName(node, initial, submit) {
 
 // ---------- grid ----------
 
+// Cells of the open tab, or of 최근 사용 / 즐겨찾기 (only files that still exist).
+function gridItems() {
+  if (listsOpen) {
+    const all = new Set(tabs.flatMap((t) => t.files.map((f) => keyOf(t.name, f))));
+    return lists[listTab].filter((k) => all.has(k)).map(splitKey);
+  }
+  const tab = tabs.find((t) => t.name === current);
+  return tab ? tab.files.map((name) => ({ tab: tab.name, name })) : [];
+}
+
+const EMPTY = {
+  tab: '이미지를 끌어다 놓거나\nCtrl+V로 붙여넣으세요',
+  recent: '복사하거나 끌어다 쓴 이모티콘이\n여기에 모여요',
+  favorites: '이모티콘을 우클릭 → 즐겨찾기 추가로\n모아 보세요',
+};
+
 async function renderGrid() {
   const grid = $('grid');
-  const tab = tabs.find((t) => t.name === current);
-  if (!tab || !tab.files.length) {
-    hidePeek();
-    grid.replaceChildren(el('p', 'empty', '이미지를 끌어다 놓거나\nCtrl+V로 붙여넣으세요'));
+  const items = gridItems();
+  hidePeek();
+  if (!items.length) {
+    grid.replaceChildren(el('p', 'empty', EMPTY[listsOpen ? listTab : 'tab']));
     return;
   }
-  const cells = tab.files.map((name) => {
+  grid.replaceChildren(...items.map(({ tab, name }) => {
     const cell = el('button', 'cell' + (selection?.has(name) ? ' selected' : ''));
     const img = el('img');
-    showThumb(img, tab.name, name);
+    showThumb(img, tab, name);
     img.draggable = false;
     cell.append(img);
-    const copy = (original) => run(async () => copyImage(await loadImage(tab.name, name), cell, original));
-    const open = (view) => run(async () => view(tab.name, name, await loadImage(tab.name, name)));
+    const copy = (original) => run(async () => {
+      await copyImage(await loadImage(tab, name), cell, original);
+      markUsed(tab, name);
+    });
+    const open = (view) => run(async () => view(tab, name, await loadImage(tab, name)));
     cell.onclick = (e) => {
       if (dragged) return;
       if (selection) toggleSelected(name, cell);
@@ -393,8 +541,10 @@ async function renderGrid() {
     cell.onpointerdown = (e) => {
       hidePeek();
       if (e.button !== 0) return;
-      if (!selection) dragFrom = { x: e.clientX, y: e.clientY, tab: tab.name, name };
+      if (!selection) dragFrom = { x: e.clientX, y: e.clientY, tab, name };
       clearTimeout(pressTimer);
+      // Multi-select works within one tab only, so not in 최근 사용 / 즐겨찾기.
+      if (listsOpen) return;
       pressTimer = setTimeout(() => {
         if (selection) return;
         // Long press: enter multi-select with this cell; swallow the click that follows.
@@ -410,18 +560,20 @@ async function renderGrid() {
       showMenu(e.clientX, e.clientY, [
         ['복사', () => copy()],
         ['원본 크기로 복사 (Ctrl+클릭)', () => copy(true)],
+        [isFavorite(tab, name) ? '즐겨찾기 해제' : '즐겨찾기 추가', () => toggleFavorite(tab, name)],
+        ...(listsOpen && listTab === 'recent' ? [['최근 사용에서 빼기', () => forgetRecent(tab, name)]] : []),
         ['자르기', () => open(openCropper)],
         ['투명 처리 (클릭해서 지우기)', () => open(openEraser)],
-        ['여러 개 선택', () => { selection = new Set(); toggleSelected(name, cell); }],
-        ['삭제', () => run(() => deleteImages(tab.name, [name]))],
+        ...(listsOpen ? [] : [
+          ['여러 개 선택', () => { selection = new Set(); toggleSelected(name, cell); }],
+          ['삭제', () => run(() => deleteImages(tab, [name]))],
+        ]),
       ]);
     };
-    cell.onpointerenter = (e) => { if (e.pointerType === 'mouse') schedulePeek(cell, tab.name, name); };
+    cell.onpointerenter = (e) => { if (e.pointerType === 'mouse') schedulePeek(cell, tab, name); };
     cell.onpointerleave = hidePeek;
     return cell;
-  });
-  hidePeek();
-  grid.replaceChildren(...cells);
+  }));
 }
 
 // ---------- hover preview ----------
@@ -500,6 +652,8 @@ async function deleteImages(tab, names) {
     await invoke('delete_image', { tab, name });
     forgetImages((key) => key === tab + '/' + name);
   }
+  const gone = new Set(names.map((n) => keyOf(tab, n)));
+  rekeyLists((key) => (gone.has(key) ? null : key));
   await refresh();
 }
 
@@ -525,10 +679,12 @@ $('sel-move').onclick = (e) => {
   const targets = tabs.filter((t) => t.name !== from);
   if (!targets.length) { toast('옮길 다른 탭이 없어요. 탭 줄 끝의 + 로 탭을 먼저 만드세요', true); return; }
   showMenu(r.left, r.top - 8, targets.map((t) => [`→ ${t.name || '기본'}`, () => run(async () => {
+    const moved = new Map();
     for (const name of names) {
-      await invoke('move_image', { from, name, to: t.name });
+      moved.set(keyOf(from, name), keyOf(t.name, await invoke('move_image', { from, name, to: t.name })));
       forgetImages((key) => key === from + '/' + name);
     }
+    rekeyLists((key) => moved.get(key) ?? key);
     endSelection();
     await refresh();
     toast(`${names.length}개를 '${t.name || '기본'}' 탭으로 옮겼어요`);
@@ -772,7 +928,10 @@ function startDragOut(e) {
   dragFrom = null;
   dragged = true;
   draggingOut = true;
-  run(async () => invoke('start_drag', await pngBytes(composite(await loadImage(tab, name)))));
+  run(async () => {
+    await invoke('start_drag', await pngBytes(composite(await loadImage(tab, name))));
+    markUsed(tab, name);
+  });
 }
 
 // ---------- import ----------
@@ -842,7 +1001,8 @@ async function importImages(images, tab) {
     }
   }
   await refresh();
-  if (ok) toast(`${ok}개 추가했어요`);
+  // From 최근 사용 / 즐겨찾기 the images went to the last open tab, which is not shown.
+  if (ok) toast(listsOpen ? `'${tab || '기본'}' 탭에 ${ok}개 추가했어요` : `${ok}개 추가했어요`);
 }
 
 // Opens the current tab's folder; PNGs put there show up via the folder watch.
@@ -953,6 +1113,7 @@ addEventListener('drop', (e) => {
     if (settings.updateCheck) {
       checkUpdate().then((tag) => tag && toast(`새 버전 ${tag} 이(가) 있어요 · 설정에서 업데이트할 수 있어요`, false, 8000)).catch(() => {});
     }
+    await loadLists();
     await refresh();
   });
   watchGallery();

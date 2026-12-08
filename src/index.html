@@ -22,7 +22,18 @@
     </div>
   </header>
 
-  <nav id="packs" class="packs"></nav>
+  <div class="packs-wrap">
+    <nav id="packs" class="packs"></nav>
+    <div id="packs-handle" class="packs-handle" title="끌어서 탭 줄 수 조절"></div>
+  </div>
+  <div id="subtabs" class="subtabs" hidden>
+    <button type="button" data-list="recent">최근 사용</button>
+    <button type="button" data-list="favorites">즐겨찾기</button>
+  </div>
+  <!-- Icon of the 최근 사용 · 즐겨찾기 pack (star with a clock). -->
+  <template id="tpl-lists-icon">
+    <svg viewBox="0 0 24 24"><path d="M10 2.5l2.3 4.7 5.2.8-3.8 3.7.9 5.1-4.6-2.4-4.6 2.4.9-5.1L2.5 8l5.2-.8z"/><circle cx="17.5" cy="17.5" r="4.5"/><path d="M17.5 15.3v2.4l1.5 1"/></svg>
+  </template>
 
   <main id="grid" class="grid"></main>
 

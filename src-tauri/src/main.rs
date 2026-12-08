@@ -209,6 +209,19 @@ fn save_settings(data: State<DataDir>, json: String) -> Result<(), String> {
     write_atomic(&data.0.join("settings.json"), json.as_bytes())
 }
 
+/// Recently used and favorite images (`"tab/name"` keys relative to the gallery folder),
+/// kept in the data folder so the gallery folder holds images only.
+#[tauri::command]
+fn load_lists(data: State<DataDir>) -> String {
+    fs::read_to_string(data.0.join("lists.json")).unwrap_or_default()
+}
+
+/// Main thread like `save_settings`, so quick saves land in order.
+#[tauri::command]
+fn save_lists(data: State<DataDir>, json: String) -> Result<(), String> {
+    write_atomic(&data.0.join("lists.json"), json.as_bytes())
+}
+
 #[tauri::command(async)]
 fn list_tabs(state: State<Gallery>) -> Result<Vec<Tab>, String> {
     let root = root(&state);
@@ -296,18 +309,16 @@ fn replace_image(state: State<Gallery>, request: Request<'_>) -> Result<(), Stri
     write_atomic(&path, png)
 }
 
-/// Moves an image to another tab, renaming it if the name is taken there.
+/// Moves an image to another tab, renaming it if the name is taken there; returns the final name.
 #[tauri::command(async)]
-fn move_image(state: State<Gallery>, from: String, name: String, to: String) -> Result<(), String> {
+fn move_image(state: State<Gallery>, from: String, name: String, to: String) -> Result<String, String> {
     let root = root(&state);
     let src = tab_dir(root.clone(), &from)?.join(plain(&name)?);
     let dir = tab_dir(root, &to)?;
     let _naming = NAMING.lock().unwrap();
-    let mut dest = dir.join(&name);
-    if dest.exists() {
-        dest = dir.join(free_png(&dir)?);
-    }
-    fs::rename(src, dest).map_err(err)
+    let moved = if dir.join(&name).exists() { free_png(&dir)? } else { name };
+    fs::rename(src, dir.join(&moved)).map_err(err)?;
+    Ok(moved)
 }
 
 #[tauri::command(async)]
@@ -781,6 +792,8 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             open_gallery,
             save_settings,
+            load_lists,
+            save_lists,
             list_tabs,
             gallery_stamp,
             read_image,
